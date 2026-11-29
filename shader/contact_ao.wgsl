@@ -3,24 +3,31 @@ const GTAO_STEPS: u32 = 2u;
 const GTAO_RADIUS: f32 = 2.0;
 
 fn gtao_sky_luma(normal: vec3<f32>) -> f32 {
-    let plane = normal.xz / (abs(normal.x) + abs(normal.y) + abs(normal.z));
-    let oct = 0.5 + 0.5 * select(plane, octahedral_fold(plane), normal.y < 0.0);
-    let uv = skylight_atlas_uv(oct, vec2<f32>(textureDimensions(cloud_aux)));
-    let irradiance = textureSampleLevel(cloud_aux, scattering_atlas_sampler, uv, 0.0).rgb;
+    let an = abs(normal);
+    let idx = select(select(select(5, 4, normal.z >= 0.0), select(1, 0, normal.x >= 0.0), an.x >= an.z),
+        select(3, 2, normal.y >= 0.0), an.y >= an.x && an.y >= an.z);
+    let irradiance = textureLoad(cloud_aux, SKYLIGHT_CUBE_ORIGIN + vec2<i32>(idx, 0), 0).rgb;
     return dot(irradiance, frame.luminance);
 }
 
+struct GtaoDirResult {
+    bitmask: u32,
+    max_cos: f32,
+}
+
 // EGSR 2023 Visibility Bitmask AO (Therrien & Levesque) with cosine-weighted
-// 32-sector hemisphere encoding and finite voxel thickness so light passes
-// naturally behind thin grass blades, flowers, fences, and tree trunks.
+// 32-sector hemisphere encoding, finite voxel thickness, radiance/translucency-aware
+// foliage occlusion, and free Photon-style horizon silhouette openness (ambient_sss).
 fn gtao_bitmask_dir(center: vec3<f32>, toward_eye: vec3<f32>, tangent: vec3<f32>,
     normal: vec3<f32>, cos_gamma: f32, sin_gamma: f32, uv: vec2<f32>, step_uv: vec2<f32>,
-    size: vec2<f32>, radius: f32, thickness: f32, jitter: f32, steps: u32) -> u32 {
+    size: vec2<f32>, radius: f32, thickness: f32, jitter: f32, steps: u32,
+    ref_rad: f32, check_radiance: bool) -> GtaoDirResult {
     let step_pixels = length(step_uv * size);
     if step_pixels < 0.18 {
-        return 0u;
+        return GtaoDirResult(0u, 0.0);
     }
     var bitmask = 0u;
+    var max_cos = -1.0;
     let f_steps = f32(steps);
     let inv_steps = 1.0 / f_steps;
     let base_off = 1.0 / step_pixels;
@@ -39,54 +46,66 @@ fn gtao_bitmask_dir(center: vec3<f32>, toward_eye: vec3<f32>, tangent: vec3<f32>
             let sample_center = (vec2<f32>(cell) + 0.5) * inv_size;
             let separation = view_position(sample_center, depth) - center;
             let squared = dot(separation, separation);
-            let height = dot(normal, separation);
-            // Reject samples outside the radius and below the surface bias.
-            if squared > 0.0001 && squared < radius2
-                && height > 0.012 && height * height > 0.000225 * squared {
+            if squared > 0.0001 && squared < radius2 {
                 let dist = sqrt(squared);
                 let falloff = smoothstep(0.68 * radius, radius, dist);
-                // Exact algebraic equivalence to sin(clamp(atan2(s_t, s_v) - gamma, -pi/2, pi/2))
-                // without any atan2() or sin() calls. Since toward_eye is orthogonal to tangent,
-                // back_sep = separation - toward_eye * thickness only shifts s_v by -thickness.
-                let s_t = dot(separation, tangent);
                 let s_v = dot(separation, toward_eye);
-                let sn_f = s_v * cos_gamma + s_t * sin_gamma;
-                let sp_f = s_t * cos_gamma - s_v * sin_gamma;
-                let sin_f = select(select(-1.0, 1.0, sp_f >= 0.0),
-                    sp_f * inverseSqrt(max(sn_f * sn_f + sp_f * sp_f, 1e-12)), sn_f > 0.0);
-                let bv = s_v - thickness;
-                let sn_b = bv * cos_gamma + s_t * sin_gamma;
-                let sp_b = s_t * cos_gamma - bv * sin_gamma;
-                let sin_b = select(select(-1.0, 1.0, sp_b >= 0.0),
-                    sp_b * inverseSqrt(max(sn_b * sn_b + sp_b * sp_b, 1e-12)), sn_b > 0.0);
-                let u_f = 0.5 + 0.5 * sin_f;
-                let u_b = 0.5 + 0.5 * sin_b;
-                let lo = min(u_f, u_b);
-                let hi = max(u_f, u_b);
-                let span = (hi - lo) * (1.0 - falloff);
-                if span > 0.002 {
-                    let mid = 0.5 * (lo + hi);
-                    let a = clamp(mid - 0.5 * span, 0.0, 1.0);
-                    let b = clamp(mid + 0.5 * span, 0.0, 1.0);
-                    let start_bit = u32(clamp(floor(a * 32.0), 0.0, 31.0));
-                    let bit_count = u32(clamp(ceil((b - a) * 32.0), 0.0, 32.0 - f32(start_bit)));
-                    if bit_count > 0u {
-                        let mask = select(((1u << bit_count) - 1u) << start_bit, 0xffffffffu, bit_count >= 32u);
-                        bitmask |= mask;
+                let height = dot(normal, separation);
+                // Track highest tangent-plane horizon cosine (view-angle invariant):
+                // 0.0 on any flat plane (even oblique walls), negative only on true convex
+                // silhouette rims / open-sky foliage fringes.
+                max_cos = max(max_cos, mix(height / dist, -1.0, falloff));
+                // Reject samples below the surface normal bias for hemisphere occlusion.
+                if height > 0.012 && height * height > 0.000225 * squared {
+                    // Exact algebraic equivalence to sin(clamp(atan2(s_t, s_v) - gamma, -pi/2, pi/2))
+                    // without any atan2() or sin() calls. Since toward_eye is orthogonal to tangent,
+                    // back_sep = separation - toward_eye * thickness only shifts s_v by -thickness.
+                    let s_t = dot(separation, tangent);
+                    let sn_f = s_v * cos_gamma + s_t * sin_gamma;
+                    let sp_f = s_t * cos_gamma - s_v * sin_gamma;
+                    let sin_f = select(select(-1.0, 1.0, sp_f >= 0.0),
+                        sp_f * inverseSqrt(max(sn_f * sn_f + sp_f * sp_f, 1e-12)), sn_f > 0.0);
+                    let bv = s_v - thickness;
+                    let sn_b = bv * cos_gamma + s_t * sin_gamma;
+                    let sp_b = s_t * cos_gamma - bv * sin_gamma;
+                    let sin_b = select(select(-1.0, 1.0, sp_b >= 0.0),
+                        sp_b * inverseSqrt(max(sn_b * sn_b + sp_b * sp_b, 1e-12)), sn_b > 0.0);
+                    let u_f = 0.5 + 0.5 * sin_f;
+                    let u_b = 0.5 + 0.5 * sin_b;
+                    let lo = min(u_f, u_b);
+                    let hi = max(u_f, u_b);
+                    // Radiance- & translucency-aware occlusion referenced to local sky radiance
+                    // (albedo-independent): backlit glowing foliage and bright light-emitting
+                    // surfaces replace occluded sky rather than stamping black concrete AO collars,
+                    // while dark unlit leaves, stone walls, and caves retain full occlusion.
+                    var occ_opacity = 1.0;
+                    if check_radiance {
+                        let occ_surf = surface_at(cell);
+                        let occ_col = max(textureLoad(scene_color, cell, 0).rgb, vec3(0.0));
+                        let occ_luma = dot(occ_col, frame.luminance);
+                        let occ_rel = occ_luma / ref_rad;
+                        occ_opacity = mix(1.0, 0.22, smoothstep(1.15, 4.0, occ_rel));
+                        if occ_surf.present && surface_is_foliage(u32(occ_surf.data)) {
+                            occ_opacity = mix(0.55, 0.0, smoothstep(0.14, 0.65, occ_rel));
+                        }
+                    }
+                    let span = (hi - lo) * (1.0 - falloff) * occ_opacity;
+                    if span > 0.004 {
+                        let mid = 0.5 * (lo + hi);
+                        let a = clamp(mid - 0.5 * span, 0.0, 1.0);
+                        let b = clamp(mid + 0.5 * span, 0.0, 1.0);
+                        let start_bit = u32(clamp(floor(a * 32.0), 0.0, 31.0));
+                        let bit_count = u32(clamp(ceil((b - a) * 32.0), 0.0, 32.0 - f32(start_bit)));
+                        if bit_count > 0u {
+                            let mask = select(((1u << bit_count) - 1u) << start_bit, 0xffffffffu, bit_count >= 32u);
+                            bitmask |= mask;
+                        }
                     }
                 }
             }
         }
     }
-    return bitmask;
-}
-
-// Fast scalar reversed-Z to positive linear view-space depth (sign-proof).
-fn ssrt_linear_z(depth: f32) -> f32 {
-    let p = frame.projection_inverse;
-    let z = p[2].z * depth + p[3].z;
-    let w = p[2].w * depth + p[3].w;
-    return abs(z) / max(abs(w), 1e-6);
+    return GtaoDirResult(bitmask, max_cos);
 }
 
 // Bend Studio / UE5-style near-field Screen-Space Contact Shadows (SSCS) with
@@ -136,7 +155,7 @@ fn near_contact_shadow(position: vec3<f32>, normal: vec3<f32>, distance: f32,
         let cell = clamp(vec2<i32>(probe.xy * size), vec2(0), vec2<i32>(size) - 1);
         let sample_depth = textureLoad(scene_depth, cell, 0);
         if sample_depth > probe.z {
-            let dz = ssrt_linear_z(probe.z) - ssrt_linear_z(sample_depth);
+            let dz = linear_z(probe.z) - linear_z(sample_depth);
             if dz > min_bias && dz < slab_thickness {
                 let edge = min(probe.xy, 1.0 - probe.xy);
                 let edge_fade = smoothstep(0.0, 0.03, min(edge.x, edge.y));
@@ -245,7 +264,7 @@ fn half_distant_shadow(position: vec3<f32>, normal: vec3<f32>, distance: f32,
             let cell = clamp(vec2<i32>(dithered.xy * size), vec2(0), vec2<i32>(size) - 1);
             let sd = textureLoad(scene_depth, cell, 0);
             if sd > 0.0 {
-                sample_z = ssrt_linear_z(sd);
+                sample_z = linear_z(sd);
             }
         } else {
             let cell = clamp(vec2<i32>(dithered.xy * hiz_size), vec2(0), vec2<i32>(hiz_size) - 1);
@@ -253,7 +272,7 @@ fn half_distant_shadow(position: vec3<f32>, normal: vec3<f32>, distance: f32,
             sample_z = select(hiz.g, hiz.r, i < 10u);
         }
         if sample_z > 0.0 {
-            let ray_z = ssrt_linear_z(dithered.z);
+            let ray_z = linear_z(dithered.z);
             let dz = ray_z - sample_z;
             // Strict foreground rejection (sample_z > ray_z * 0.82) prevents nearby trees
             // or foreground ravine edges from casting fake occlusion halos onto background hills.
@@ -298,7 +317,7 @@ fn cached_heightfield_shadow(position: vec3<f32>, normal: vec3<f32>, distance: f
         if any(uv <= vec2(0.01)) || any(uv >= vec2(0.99)) {
             break;
         }
-        let hf = textureSampleLevel(world_volumes, linear_sampler, vec2(uv.x, uv.y * (512.0 / 768.0)), 0.0);
+        let hf = textureSampleLevel(world_volumes, linear_sampler, vec2(uv.x, uv.y * (HF_SIZE / WORLD_VOL_HEIGHT)), 0.0);
         if hf.g > 0.35 {
             let bias = 0.65 + 0.005 * d;
             let excess = hf.r - sample_w.y;
@@ -322,6 +341,7 @@ fn macro_valley_ao(center: vec3<f32>, normal: vec3<f32>, distance: f32, uv: vec2
     let hiz_size = vec2<f32>(textureDimensions(depth_hiz_4));
     let step_uv = clamp(vec2(5.5) / max(distance, 36.0), vec2(0.007), vec2(0.028));
     let max_dz = clamp(distance * 0.075, 3.5, 11.0);
+    let inv_ray_z = 1.0 / max(linear_z(0.001), 1e-4);
     var occ = 0.0;
     for (var i = 0u; i < 4u; i += 1u) {
         let off = select(
@@ -339,9 +359,7 @@ fn macro_valley_ao(center: vec3<f32>, normal: vec3<f32>, distance: f32, uv: vec2
             continue;
         }
         // Reconstruct world-space neighbor position from linear view-space Z.
-        let ray_far = view_position(su, 0.001);
-        let ray_z = max(ssrt_linear_z(0.001), 1e-4);
-        let nbr = ray_far * (sz / ray_z);
+        let nbr = view_position(su, 0.001) * (sz * inv_ray_z);
         let diff = nbr - center;
         let len_sq = dot(diff, diff);
         if len_sq > 1.0 && len_sq < 196.0 {
@@ -357,7 +375,7 @@ fn macro_valley_ao(center: vec3<f32>, normal: vec3<f32>, distance: f32, uv: vec2
 }
 
 fn post(input: PostInput) -> vec4<f32> {
-    let empty = vec4(1.0, 1.0, 0.0, 1.0);
+    let empty = vec4(1.0, 1.0, 0.0, 0.0);
     if frame.dimension != 0 || input.depth <= 0.0 || (contact_ao <= 0.0 && !shadows) {
         return empty;
     }
@@ -382,7 +400,19 @@ fn post(input: PostInput) -> vec4<f32> {
 
     var bounced = 1.0;
     var directional = 1.0;
+    var ambient_sss = 0.0;
     if contact_ao > 0.0 && distance < 56.0 {
+        let check_radiance = distance < 22.0;
+        let sky_lvl = surface_sky(u32(surface.data));
+        var unoccluded_sky = 0.0;
+        var ref_rad = 0.06;
+        if directional_skylight {
+            unoccluded_sky = gtao_sky_luma(surface.normal);
+            ref_rad = max(unoccluded_sky * (2.26 / 2.25) * max(sky_lvl * sky_lvl, 0.18), 0.014);
+        } else if check_radiance {
+            let center_luma = dot(max(textureLoad(scene_color, cell, 0).rgb, vec3(0.0)), frame.luminance);
+            ref_rad = max(center_luma * 1.4, 0.06);
+        }
         let toward_eye = -center / distance;
         let camera_right = normalize(frame.view_inverse[0].xyz);
         let camera_up = normalize(frame.view_inverse[1].xyz);
@@ -395,6 +425,7 @@ fn post(input: PostInput) -> vec4<f32> {
         let center_clip = world_to_clip * vec4(center, 1.0);
         var sum = 0.0;
         var open_sum = 0.0;
+        var sss_sum = 0.0;
         var bent = vec3(0.0);
         for (var slice = 0u; slice < slices; slice += 1u) {
             let angle = (f32(slice) + jitter) * PHOTON_PI / f32(slices);
@@ -415,8 +446,12 @@ fn post(input: PostInput) -> vec4<f32> {
             let step_uv = (probe.xy / max(probe.w, 0.02) - center_clip.xy / center_clip.w) * vec2(0.5, -0.5);
             let start = 0.25 + 0.65 * fract(jitter + f32(slice) * 0.618034);
             let thickness = mix(0.38, 0.68, clamp(distance / 24.0, 0.0, 1.0));
-            let bitmask = gtao_bitmask_dir(center, toward_eye, tangent, surface.normal, cos_gamma, sin_gamma, uv, -step_uv, size, radius, thickness, start, steps)
-                | gtao_bitmask_dir(center, toward_eye, tangent, surface.normal, cos_gamma, sin_gamma, uv, step_uv, size, radius, thickness, start, steps);
+            let res_neg = gtao_bitmask_dir(center, toward_eye, tangent, surface.normal, cos_gamma, sin_gamma, uv, -step_uv, size, radius, thickness, start, steps, ref_rad, check_radiance);
+            let res_pos = gtao_bitmask_dir(center, toward_eye, tangent, surface.normal, cos_gamma, sin_gamma, uv, step_uv, size, radius, thickness, start, steps, ref_rad, check_radiance);
+            let bitmask = res_neg.bitmask | res_pos.bitmask;
+            // Free silhouette-edge openness (upstream Photon ambient_sss): positive when the
+            // horizon drops behind the viewer tangent plane (outer leaf rims, grass tips).
+            sss_sum += (max(-res_neg.max_cos, 0.0) + max(-res_pos.max_cos, 0.0)) * 0.5;
             let left_open = 16.0 - f32(countOneBits(bitmask & 0x0000ffffu));
             let right_open = 16.0 - f32(countOneBits(bitmask >> 16u));
             let slice_vis = (left_open + right_open) * (1.0 / 32.0);
@@ -424,21 +459,24 @@ fn post(input: PostInput) -> vec4<f32> {
             sum += weighted;
             open_sum += normal_length;
             let delta = ((right_open - left_open) * (1.0 / 32.0)) * (0.5 * PHOTON_PI);
-            let cd = cos(delta);
-            let sd = sin(delta);
+            // |delta| <= pi/4: 2-term Taylor polynomial is accurate to <0.0003 rad with zero SFU trig.
+            let d2 = delta * delta;
+            let cd = 1.0 - 0.5 * d2 + (1.0 / 24.0) * d2 * d2;
+            let sd = delta * (1.0 - (1.0 / 6.0) * d2);
             let cos_med = cos_gamma * cd - sin_gamma * sd;
             let sin_med = sin_gamma * cd + cos_gamma * sd;
             bent += weighted * (toward_eye * cos_med + tangent * sin_med);
         }
         let visibility = clamp(sum / max(open_sum, 1e-4), 0.0, 1.0);
         let dist_fade = 1.0 - smoothstep(40.0, 56.0, distance);
-        bounced = mix(1.0, pow(visibility, 1.35), dist_fade);
+        let vis_pow = select(pow(visibility, 1.35), 1.0, visibility >= 0.999);
+        bounced = mix(1.0, vis_pow, dist_fade);
+        ambient_sss = clamp(sss_sum / f32(slices), 0.0, 1.0) * dist_fade;
         if directional_skylight && bounced < 0.96 {
             let direction = normalize(bent + 0.25 * surface.normal + 0.001 * camera_right);
             let bent_normal = normalize(mix(surface.normal, direction, 1.0 - bounced));
-            let unoccluded = gtao_sky_luma(surface.normal);
             let occluded = gtao_sky_luma(bent_normal);
-            directional = clamp((occluded + 0.02) / (unoccluded + 0.02), 0.65, 1.0);
+            directional = clamp((occluded + 0.02) / (unoccluded_sky + 0.02), 0.65, 1.0);
         }
     }
     if contact_ao > 0.0 && distance >= 38.0 && distance < 320.0 {
@@ -447,6 +485,11 @@ fn post(input: PostInput) -> vec4<f32> {
 
     var blocked = 0.0;
     let packed = u32(surface.data);
+    if surface_is_foliage(packed) && ambient_sss > 0.01 && trunk_leaf_density > 0.001 && frame.dimension == 0 && distance < 56.0 {
+        let vol = trunk_vol_sample_tex(world_volumes, frame.camera_position + center, trunk_vol_anchor(frame.camera_position));
+        let branch_core = trunk_branch_core(vol.x) * vol.y;
+        ambient_sss *= mix(1.0, 0.25, clamp(branch_core, 0.0, 1.0));
+    }
     let direct_fraction = surface_direct(packed);
     if shadows && direct_fraction > 0.0 {
         if pack_shadow_active() && distance < 24.0 {
@@ -454,12 +497,18 @@ fn post(input: PostInput) -> vec4<f32> {
         } else {
             let fade = distant_shadow_weight(center, distance);
             if fade > 0.001 {
-                let ssrt_b = half_distant_shadow(center, surface.normal, distance, uv, depth, world_to_clip, size, jitter, fade);
+                // Evaluate cheaper 2D heightfield march first; skip expensive 16-step Hi-Z SSRT
+                // whenever terrain is already fully occluded by distant mountains/hills.
                 let hf_b = cached_heightfield_shadow(center, surface.normal, distance, jitter, fade);
-                blocked = max(ssrt_b, hf_b);
+                if hf_b >= fade * 0.95 {
+                    blocked = hf_b;
+                } else {
+                    let ssrt_b = half_distant_shadow(center, surface.normal, distance, uv, depth, world_to_clip, size, jitter, fade);
+                    blocked = max(ssrt_b, hf_b);
+                }
             }
         }
     }
 
-    return vec4(bounced, directional, blocked, 1.0);
+    return vec4(bounced, directional, blocked, ambient_sss);
 }

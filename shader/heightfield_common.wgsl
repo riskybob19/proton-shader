@@ -4,6 +4,7 @@ override cached_distant_shadows: bool = true;
 // 512x512 rgba16float @ 2m/texel = 1024x1024m (+/-512m around snapped camera anchor).
 // Channels: .r = cached world Y, .g = confidence (0..1), .b = source (1=shadow, 0.5=depth), .a = age.
 const HF_SIZE: f32 = 512.0;
+const WORLD_VOL_HEIGHT: f32 = 768.0;
 const HF_CELL_SIZE: f32 = 2.0;
 const HF_EXTENT: f32 = 1024.0;
 

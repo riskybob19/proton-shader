@@ -1,42 +1,16 @@
+override native_water_mirror: bool = false;
+
 // The sky stage runs without terrain shadow bindings.
 fn fog_shadow(_position: vec3<f32>) -> vec3<f32> {
     return vec3(1.0);
 }
 
-fn cloud_coverage(world: vec2<f32>) -> f32 {
-    return cumulus_coverage(world);
-}
-
-// Fast 4-tap cubic B-spline reconstruction over the 768x768 octahedral cloud dome.
-// Open sky is rendered at 1:1 native screen resolution via cloud_screen_history in
-// composite.wgsl, so sky.wgsl stays ultra-lean for translucent glass/water refraction.
+// Fast 1-tap bilinear reconstruction over the 384x384 Lambert disk cloud dome, matching
+// composite.wgsl's sample_environment() bit-for-bit so rain-streak extraction never leaves
+// cubic-vs-bilinear square halos on cloud edges during rain.
 fn sky_environment(direction: vec3<f32>) -> vec4<f32> {
-    let map_size = vec2<f32>(textureDimensions(cloud_environment_map));
-    let texel = cloud_map_texel(direction) - 0.5;
-    let base = floor(texel) + 0.5;
-    let f = fract(texel);
-    let f2 = f * f;
-    let f3 = f2 * f;
-    let inv = 1.0 - f;
-    let w0 = inv * inv * inv / 6.0;
-    let w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
-    let w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
-    let w3 = f3 / 6.0;
-    let near_weight = w0 + w1;
-    let far_weight = w2 + w3;
-    let near = base - w0 / near_weight;
-    let far = base + 1.0 + w3 / far_weight;
-    let uv00 = vec2(near.x, near.y) / map_size;
-    let uv10 = vec2(far.x, near.y) / map_size;
-    let uv01 = vec2(near.x, far.y) / map_size;
-    let uv11 = vec2(far.x, far.y) / map_size;
-    let s00 = textureSampleLevel(cloud_environment_map, scattering_atlas_sampler, uv00, 0.0);
-    let s10 = textureSampleLevel(cloud_environment_map, scattering_atlas_sampler, uv10, 0.0);
-    let s01 = textureSampleLevel(cloud_environment_map, scattering_atlas_sampler, uv01, 0.0);
-    let s11 = textureSampleLevel(cloud_environment_map, scattering_atlas_sampler, uv11, 0.0);
-    let top = s00 * (near_weight.x * near_weight.y) + s10 * (far_weight.x * near_weight.y);
-    let bot = s01 * (near_weight.x * far_weight.y) + s11 * (far_weight.x * far_weight.y);
-    return max(top + bot, vec4(0.0));
+    let uv = cloud_map_texel(direction) / vec2<f32>(textureDimensions(cloud_environment_map));
+    return max(textureSampleLevel(cloud_environment_map, scattering_atlas_sampler, uv, 0.0), vec4(0.0));
 }
 
 fn sky(input: SkyInput) -> vec4<f32> {
@@ -66,6 +40,17 @@ fn sky(input: SkyInput) -> vec4<f32> {
         return vec4(atmosphere(ray) + sky_celestial(ray), 1.0);
     }
     let above_clouds = frame.camera_position.y >= CLOUD_BASE - 8.0;
+
+    // Fast path when screen-space clouds (cloud_screen_compute + composite.wgsl) render the
+    // full open sky: output 1-fetch sky_environment(ray) above -0.08 and 1-fetch atmosphere(ray)
+    // on the hidden lower hemisphere (eliminating ~1M wasted air-fog raymarches behind terrain!).
+    if !native_water_mirror && volumetric_clouds && cloud_cover > 0.0 {
+        if above_clouds || ray.y >= -0.08 {
+            return vec4(sky_environment(ray).rgb, 1.0);
+        }
+        return vec4(atmosphere(ray), 1.0);
+    }
+
     let below_fade = select(0.0, 1.0 - smoothstep(-0.072, -0.032, ray.y), above_clouds);
 
     let base_atmo = atmosphere(ray);

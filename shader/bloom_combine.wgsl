@@ -1,9 +1,10 @@
 override bloom_strength: f32 = 0.14;
 override cas_strength: f32 = 0.45;
-override auto_exposure: bool = false;
 override underwater_distortion: f32 = 0.5;
 override heat_distortion: f32 = 0.65;
 override sun_lens_halo: f32 = 0.45;
+override full_res_clouds: bool = false;
+override fog_strength: f32 = 0.85;
 
 // Physically based long-distance atmospheric optical turbulence (Chimitt & Chan Tilt-then-Blur
 // + Monin-Obukhov h^-4/3 convective boundary layer + 2-octave Kolmogorov buoyancy eddies).
@@ -168,7 +169,7 @@ fn physical_sun_halo(uv: vec2<f32>, aspect: f32) -> vec3<f32> {
     if sun_lens_halo <= 0.001 || frame.dimension != 0 || frame.eye_in != 0u || frame.sun_direction.y < -0.02 {
         return vec3(0.0);
     }
-    let clip = frame.projection * frame.view * vec4(frame.sun_direction, 0.0);
+    let clip = frame.projection * (frame.view * vec4(frame.sun_direction, 0.0));
     if clip.w <= 0.0 {
         return vec3(0.0);
     }
@@ -177,9 +178,20 @@ fn physical_sun_halo(uv: vec2<f32>, aspect: f32) -> vec3<f32> {
     if any(sun_uv < vec2(-0.25)) || any(sun_uv > vec2(1.25)) {
         return vec3(0.0);
     }
+    // Distance early-out BEFORE the 5-tap visibility probe skips 15 full-res texture reads on
+    // pixels outside the corona (~0.80) and ghost (~0.25) radii.
+    let delta = vec2((uv.x - sun_uv.x) * aspect, uv.y - sun_uv.y);
+    let dist_sq = dot(delta, delta);
+    let ghost_uv = vec2(0.5) - (sun_uv - vec2(0.5)) * 0.55;
+    let g_delta = vec2((uv.x - ghost_uv.x) * aspect, uv.y - ghost_uv.y);
+    let g_dist_sq = dot(g_delta, g_delta);
+    if dist_sq > 0.64 && g_dist_sq > 0.0625 {
+        return vec3(0.0);
+    }
     // 5-tap visibility probe around the solar disk (checks terrain depth, exact 1080p
     // cloud transmittance, and high solar-disk luminance so opaque clouds never trigger corona).
-    let sc_size = vec2<i32>(textureDimensions(cloud_screen_history));
+    let sc_tex_size = vec2<i32>(textureDimensions(cloud_screen_history));
+    let sc_size = select(max(sc_tex_size / 2, vec2(1)), sc_tex_size, full_res_clouds);
     let tap_r = vec2(0.007, 0.007 * aspect);
     var sun_vis = 0.0;
     var sun_col = vec3(0.0);
@@ -197,7 +209,7 @@ fn physical_sun_halo(uv: vec2<f32>, aspect: f32) -> vec3<f32> {
         let d = depth_at(p_uv);
         if d <= 0.0 {
             let sc_px = clamp(vec2<i32>(p_uv * vec2<f32>(sc_size)), vec2(0), sc_size - 1);
-            let sc_raw = unpack_u32_vec4(textureLoad(cloud_screen_history, sc_px, 0));
+            let sc_raw = unpack4x8unorm(textureLoad(cloud_screen_history, sc_px, 0).x);
             let cloud_vis = select(1.0, clamp((sc_raw.a - 0.02) * (1.0 / 0.98), 0.0, 1.0), sc_raw.a >= 0.01);
             let c = max(textureSampleLevel(taa_history, linear_sampler, p_uv, 0.0).rgb, vec3(0.0));
             let l = dot(c, frame.luminance);
@@ -211,17 +223,18 @@ fn physical_sun_halo(uv: vec2<f32>, aspect: f32) -> vec3<f32> {
         return vec3(0.0);
     }
     let sun_tint = normalize(sun_col / max(sun_vis * 5.0, 1e-4) + vec3(0.05)) * vec3(1.12, 0.98, 0.82);
-    let delta = vec2((uv.x - sun_uv.x) * aspect, uv.y - sun_uv.y);
-    let dist = length(delta);
-    let angle = atan2(delta.y, delta.x);
-    // Soft atmospheric corona + subtle 6-blade aperture diffraction star.
+    let inv_d = inverseSqrt(max(dist_sq, 1e-8));
+    let dist = dist_sq * inv_d;
+    // Soft atmospheric corona + subtle 6-blade aperture diffraction star via Chebyshev cos(3*theta + 0.35).
     let corona = exp(-dist * 7.5) * 0.14 + exp(-dist * 24.0) * 0.22;
-    let rays = pow(abs(cos(angle * 3.0 + 0.35)), 10.0) * exp(-dist * 11.5) * 0.11;
+    let c = (delta.x * 0.9932 - delta.y * 0.1164) * inv_d;
+    let c3 = abs(c * (4.0 * c * c - 3.0));
+    let c3_2 = c3 * c3;
+    let c3_4 = c3_2 * c3_2;
+    let rays = (c3_4 * c3_4 * c3_2) * exp(-dist * 11.5) * 0.11;
     // Faint warm-cool chromatic ghost along the opposite optical axis.
-    let ghost_uv = vec2(0.5) - (sun_uv - vec2(0.5)) * 0.55;
-    let g_delta = vec2((uv.x - ghost_uv.x) * aspect, uv.y - ghost_uv.y);
-    let g_dist = length(g_delta);
-    let ghost = exp(-pow((g_dist - 0.085) * 26.0, 2.0)) * 0.032 * vec3(0.85, 0.96, 1.15);
+    let gd = (sqrt(g_dist_sq) - 0.085) * 26.0;
+    let ghost = exp(-(gd * gd)) * 0.032 * vec3(0.85, 0.96, 1.15);
     let edge_damp = 1.0 - smoothstep(0.75, 1.20, max(abs(ndc.x), abs(ndc.y)));
     let weather_damp = (1.0 - 0.85 * frame.rain) * smoothstep(-0.02, 0.14, frame.sun_direction.y);
     return (sun_tint * (corona + rays) + ghost) * (sun_vis * sun_lens_halo * edge_damp * weather_damp);
@@ -232,6 +245,7 @@ fn post(input: PostInput) -> vec4<f32> {
     let pixel = clamp(vec2<i32>(input.pixel), vec2(0), size - 1);
     let submerged = frame.dimension == 0 && frame.eye_in == 1u;
 
+    let center_sample = textureLoad(taa_history, pixel, 0);
     var sample_uv = input.uv;
     var resolved: vec3<f32>;
     if submerged && underwater_distortion > 0.001 {
@@ -257,10 +271,9 @@ fn post(input: PostInput) -> vec4<f32> {
         let col_b = textureSampleLevel(taa_history, linear_sampler, uv_b, 0.0).b;
         let refracted = vec3(col_r, col_g, col_b);
         // Relax CAS sharpening underwater so distant geometry softens naturally with depth.
-        let sharp = cas_sharpen(pixel, size, textureLoad(taa_history, pixel, 0).rgb);
+        let sharp = cas_sharpen(pixel, size, center_sample.rgb);
         resolved = mix(refracted, sharp, 0.25 * (1.0 - dist_amt * 0.65));
     } else {
-        let center_sample = textureLoad(taa_history, pixel, 0);
         let heat = atmospheric_heat_distortion(input.uv, input.depth, center_sample, size);
         if heat.turb > 0.012 {
             sample_uv = heat.uv;
@@ -277,13 +290,8 @@ fn post(input: PostInput) -> vec4<f32> {
         }
     }
 
-    var auto_exp = 1.0;
-    if auto_exposure {
-        let stored_exp = textureLoad(sky_lighting, EXPOSURE_CELL, 0).x;
-        auto_exp = select(1.0, clamp(stored_exp, 0.60, 1.85), stored_exp > 0.2);
-    }
     if bloom_strength <= 0.0 {
-        return vec4(resolved * auto_exp, 1.0);
+        return vec4(resolved, 1.0);
     }
 
     let near_glow = textureSampleLevel(bloom_near, linear_sampler, sample_uv, 0.0).rgb;
@@ -291,25 +299,25 @@ fn post(input: PostInput) -> vec4<f32> {
     let far_glow = textureSampleLevel(bloom_far, linear_sampler, sample_uv, 0.0).rgb;
     let halo_glow = 0.45 * wide_glow + 0.55 * far_glow;
     // Upstream Photon Bloomy Fog above water + Jaffe-McGlamery small-angle forward-scatter
-    // optical PSF underwater (softens distant submerged blocks & wraps sea lanterns/shafts in halos).
+    // optical PSF underwater, driven directly by full-res taa_history.a linear distance
+    // (zero silhouette bleed and zero fog_transmittance render target dependency!).
     if frame.dimension == 0 {
-        if frame.eye_in == 0u && input.depth > 0.0 {
-            // Depth-guarded nearest half-res fog transmittance lookup (prevents sky/cloud
-            // alpha from bleeding across silhouette edges and creating dark-scene halos).
-            let fog_size = vec2<i32>(textureDimensions(fog_transmittance));
-            let fog_cell = clamp(pixel / 2, vec2(0), fog_size - 1);
-            let fog_uv = (vec2<f32>(fog_cell) + 0.5) / vec2<f32>(fog_size);
-            if depth_at(fog_uv) > 0.0 {
-                let fog_sample = textureLoad(fog_transmittance, fog_cell, 0);
-                let fog_opacity = clamp(1.0 - dot(fog_sample.rgb, vec3(0.333333)), 0.0, 1.0);
-                let day_mask = smoothstep(-0.04, 0.18, frame.sun_direction.y);
-                let luma_guard = smoothstep(0.015, 0.14, dot(resolved, frame.luminance));
-                let bloomy_w = fog_opacity * fog_opacity * fog_opacity * 0.11 * day_mask * luma_guard;
-                resolved = mix(resolved, halo_glow, bloomy_w);
-            }
+        if frame.eye_in == 0u && input.depth > 0.0 && fog_strength > 0.0 {
+            let lin_dist = select(length(view_position(input.uv, input.depth)), center_sample.a, center_sample.a > 0.0);
+            let sky_open = smoothstep(0.05, 0.55, frame.eye_light_smooth.y);
+            let day_mask = smoothstep(-0.04, 0.18, frame.sun_direction.y);
+            let air_ext = mix(0.0022 + 0.0020 * frame.wetness, 0.014, frame.rain) * fog_strength * sky_open;
+            let fog_opacity = clamp(1.0 - exp(-lin_dist * air_ext), 0.0, 1.0);
+            let luma_guard = smoothstep(0.015, 0.14, dot(resolved, frame.luminance));
+            let bloomy_w = fog_opacity * fog_opacity * fog_opacity * 0.11 * day_mask * luma_guard;
+            resolved = mix(resolved, halo_glow, bloomy_w);
         } else if submerged {
-            let fog_trans = textureSampleLevel(fog_transmittance, linear_sampler, sample_uv, 0.0).rgb;
-            let uw_opacity = clamp(1.0 - dot(fog_trans, vec3(0.333333)), 0.0, 1.0);
+            let uw_dist = select(
+                select(max(frame.render_distance, 32.0), length(view_position(sample_uv, input.depth)), input.depth > 0.0),
+                center_sample.a,
+                center_sample.a > 0.0,
+            );
+            let uw_opacity = clamp(1.0 - exp(-min(uw_dist, 64.0) * 0.085), 0.0, 1.0);
             let psf_strength = mix(0.10, 0.26, clamp(underwater_distortion, 0.0, 1.0));
             resolved = mix(resolved, halo_glow, uw_opacity * uw_opacity * psf_strength);
         }
@@ -317,5 +325,5 @@ fn post(input: PostInput) -> vec4<f32> {
     let uw_bloom_boost = select(1.0, 1.35, submerged);
     let multi_bloom = 0.42 * near_glow + 0.34 * wide_glow + 0.24 * far_glow;
     let lens_halo = physical_sun_halo(sample_uv, frame.resolution.x / max(frame.resolution.y, 1.0));
-    return vec4((resolved + bloom_strength * uw_bloom_boost * multi_bloom + lens_halo) * auto_exp, 1.0);
+    return vec4(resolved + bloom_strength * uw_bloom_boost * multi_bloom + lens_halo, 1.0);
 }

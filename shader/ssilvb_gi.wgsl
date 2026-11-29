@@ -4,10 +4,10 @@
 //   Layer 3: Off-Screen World-Space Shadow-Map Bounce (Depth-RSM over 256x256m shadow_map, 360 deg)
 
 fn gi_sky_irradiance(normal: vec3<f32>) -> vec3<f32> {
-    let plane = normal.xz / (abs(normal.x) + abs(normal.y) + abs(normal.z));
-    let oct = 0.5 + 0.5 * select(plane, octahedral_fold(plane), normal.y < 0.0);
-    let uv = skylight_atlas_uv(oct, vec2<f32>(textureDimensions(cloud_aux)));
-    return max(textureSampleLevel(cloud_aux, scattering_atlas_sampler, uv, 0.0).rgb, vec3(0.0));
+    let an = abs(normal);
+    let idx = select(select(select(5, 4, normal.z >= 0.0), select(1, 0, normal.x >= 0.0), an.x >= an.z),
+        select(3, 2, normal.y >= 0.0), an.y >= an.x && an.y >= an.z);
+    return max(textureLoad(cloud_aux, SKYLIGHT_CUBE_ORIGIN + vec2<i32>(idx, 0), 0).rgb, vec3(0.0));
 }
 
 fn gi_cloud_vis(position: vec3<f32>) -> f32 {
@@ -15,10 +15,7 @@ fn gi_cloud_vis(position: vec3<f32>) -> f32 {
         return 1.0;
     }
     let projected = position.xz - frame.light_direction.xz * (position.y / frame.light_direction.y);
-    let uv = 0.5 + projected * (1.0 / CLOUD_SHADOW_EXTENT);
-    if any(uv <= vec2(0.01)) || any(uv >= vec2(0.99)) {
-        return 1.0;
-    }
+    let uv = cloud_shadow_map_uv(projected);
     let cell = vec2(0.5) + uv * vec2(CLOUD_MAP_WIDTH - 1.0, CLOUD_MAP_HEIGHT - 1.0)
         + CLOUD_MAP_ORIGIN;
     return clamp(textureSampleLevel(cloud_aux, scattering_atlas_sampler,
@@ -40,7 +37,7 @@ fn ssilvb_sample_radiance(s_pos: vec3<f32>, cell: vec2<i32>, size_f: vec2<f32>, 
                 let hist = textureLoad(taa_history_previous, prev_cell, 0);
                 let expected = length(old_pos);
                 if hist.a > 0.0 && abs(hist.a - expected) < max(0.65, 0.12 * expected) {
-                    rad = mix(rad, max(hist.rgb, vec3(0.0)), 0.48);
+                    rad = mix(rad, max(hist.rgb, vec3(0.0)), 0.58);
                 }
             }
         }
@@ -69,13 +66,14 @@ fn ssilvb_march_dir(center: vec3<f32>, toward_eye: vec3<f32>, tangent: vec3<f32>
     var accum = vec3(0.0);
     let f_steps = f32(steps);
     let inv_steps = 1.0 / f_steps;
-    let base_off = 1.5 / step_pixels;
+    let base_off = max(2.2 / step_pixels, 0.28 / max(radius * inv_steps, 0.15));
     let radius2 = radius * radius;
     let inv_size = 1.0 / size_f;
 
     for (var tap = 0u; tap < steps; tap += 1u) {
         let t = (f32(tap) + jitter) * inv_steps;
-        let sample_uv = uv + step_uv * (t * t * f_steps + base_off);
+        let radial = mix(t, t * t, 0.45) * f_steps + base_off;
+        let sample_uv = uv + step_uv * radial;
         if any(sample_uv <= vec2(0.002)) || any(sample_uv >= vec2(0.998)) {
             break;
         }
@@ -131,31 +129,55 @@ fn ssilvb_march_dir(center: vec3<f32>, toward_eye: vec3<f32>, tangent: vec3<f32>
         }
         let sector_mask = select(((1u << bit_count) - 1u) << start_bit, 0xffffffffu, bit_count >= 32u);
         let new_bits = sector_mask & (~bitmask);
-        bitmask |= sector_mask;
         if new_bits == 0u {
             continue;
         }
 
         let sender = surface_at(cell);
         if !sender.present {
+            bitmask |= sector_mask;
             continue;
         }
         let dir = separation * inv_dist;
-        let sender_facing = smoothstep(-0.15, 0.55, dot(sender.normal, -dir));
+        // Translucent backlit foliage radiates SSS omnidirectionally from porous crowns:
+        // commit an alternating 50% bitmask for foliage so brighter backlit outer leaves
+        // behind an inner leaf block still shine through onto tree trunks & forest floors
+        // (while opaque walls still commit 100% and strictly bound total solid angle <= 32 bits).
+        let is_foliage_sender = surface_is_foliage(u32(sender.data));
+        let pore_mask = select(0x55555555u, 0xaaaaaaaau, (tap & 1u) != 0u);
+        let occ_bits = select(
+            sector_mask,
+            select(sector_mask & pore_mask, sector_mask, bit_count <= 1u),
+            is_foliage_sender,
+        );
+        let contrib_bits = occ_bits & (~bitmask);
+        bitmask |= occ_bits;
+        if contrib_bits == 0u {
+            continue;
+        }
+        let raw_facing = dot(sender.normal, -dir);
+        // Gentle grazing acceptance preserves 90-degree Minecraft floor-to-wall bounce
+        // while still rejecting strictly back-facing walls.
+        let sender_facing = select(
+            smoothstep(-0.18, 0.32, raw_facing),
+            mix(0.72, 1.0, abs(raw_facing)),
+            is_foliage_sender,
+        );
         if sender_facing <= 0.01 {
             continue;
         }
-        let sector_weight = f32(countOneBits(new_bits)) * (1.0 / 32.0);
-        let rad = ssilvb_sample_radiance(s_pos, cell, size_f, size_i, squared < 64.0);
-        accum += rad * (sector_weight * sender_facing);
+        let sector_weight = f32(countOneBits(contrib_bits)) * (1.0 / 32.0);
+        let rad = ssilvb_sample_radiance(s_pos, cell, size_f, size_i, squared < 81.0);
+        let foliage_boost = select(1.0, 2.25, is_foliage_sender);
+        accum += rad * (sector_weight * sender_facing * foliage_boost);
     }
-    return SsilvbSliceResult(accum, bitmask);
+    return SsilvbSliceResult(accum * 1.85, bitmask);
 }
 
 // Layer 3: Off-Screen World-Space Shadow-Map Bounce (Depth-RSM).
-// Samples 6 temporally rotated sunlit VPLs directly from Horizon's 1024x1024 shadow_map
-// (covering 256x256 blocks around the player, 360 deg including behind the camera),
-// reconstructing exact 3D world-space VPL offsets from orthographic frame.shadow_view_proj.
+// Samples 4 temporally rotated stratified sunlit VPLs (3.5..15 m) directly from Horizon's
+// shadow_map (360 deg including behind the camera), reconstructing exact 3D world-space VPL
+// offsets from orthographic frame.shadow_view_proj.
 fn shadow_map_rsm_bounce(center: vec3<f32>, normal: vec3<f32>, distance: f32,
     sky_level: f32, world_to_clip: mat4x4<f32>, size_f: vec2<f32>, size_i: vec2<i32>,
     jitter: f32) -> vec3<f32> {
@@ -186,19 +208,24 @@ fn shadow_map_rsm_bounce(center: vec3<f32>, normal: vec3<f32>, distance: f32,
 
     let sh_size = pack_shadow_size();
     let sh_size_f = vec2<f32>(sh_size);
-    // 1 shadow texel in world meters (~0.25m at 1024 / 256m) -> search radius ~20m.
-    let radius_uv = clamp(20.0 * sqrt(dot(rx, rx)) * 0.5, 0.035, 0.14);
+    // Search radius ~16 m so tap 0..1 catch strong 3..8 m sunlit bounce at cave mouths & cliffs.
+    let radius_uv = clamp(16.0 * sqrt(dot(rx, rx)) * 0.5, 0.028, 0.12);
 
     let rot_a = jitter * TAU;
     let ca = cos(rot_a);
     let sa = sin(rot_a);
     let rot = mat2x2<f32>(vec2(ca, sa), vec2(-sa, ca));
-    var flux_sum = 0.0;
+    var ground_flux = 0.0;
+    var canopy_flux = 0.0;
     let check_dedup = ssilvb_gi && distance < 36.0;
-    for (var k = 0u; k < 3u; k += 1u) {
-        let v_off = select(select(vec2(0.408248, 0.0), vec2(-0.521402, 0.477640), k == 1u),
-            vec2(0.079788, -0.909359), k == 2u);
-        let duv = (rot * v_off) * radius_uv;
+    let taps = array<vec2<f32>, 4>(
+        vec2( 0.220,  0.000),
+        vec2(-0.332,  0.304),
+        vec2( 0.061, -0.697),
+        vec2( 0.678,  0.651),
+    );
+    for (var k = 0u; k < 4u; k += 1u) {
+        let duv = (rot * taps[k]) * radius_uv;
         let tap_uv = p.xy + duv;
         if any(tap_uv <= vec2(0.005)) || any(tap_uv >= vec2(0.995)) {
             continue;
@@ -215,23 +242,24 @@ fn shadow_map_rsm_bounce(center: vec3<f32>, normal: vec3<f32>, distance: f32,
         let d_z = tap_z - p.z;
         let delta = rx * (d_ndc_x * inv_rx2) + ry * (d_ndc_y * inv_ry2) + rz * (d_z * inv_rz2);
         let d2 = dot(delta, delta);
-        if d2 < 2.25 || d2 > 625.0 {
+        let is_overhead_canopy = d_z < -0.0005 && delta.y > 0.0;
+        let min_d2 = select(1.44, 0.81, is_overhead_canopy);
+        if d2 < min_d2 || d2 > 484.0 {
             continue;
         }
         let inv_d = inverseSqrt(d2);
         let dir = delta * inv_d;
         // Must lie in the receiver's upper hemisphere (avoid self-bounce on flat ground).
         let n_dot_dir = dot(normal, dir);
-        if n_dot_dir <= 0.08 {
+        if n_dot_dir <= 0.06 {
             continue;
         }
-        // Sunlit VPL faces generally toward the sun; weight smoothly by bounce alignment.
-        let vpl_align = clamp(0.22 + 0.78 * max(dot(frame.light_direction, -dir), 0.0), 0.0, 1.0);
         let dist = d2 * inv_d;
-        let atten = (1.0 / (1.0 + 0.055 * d2)) * (1.0 - smoothstep(13.0, 23.0, dist));
+        // Area-integrated patch attenuation (matches sunlit ground/cliff patches rather than point lights).
+        let atten = (1.0 / (1.0 + 0.012 * d2)) * (1.0 - smoothstep(11.0, 20.0, dist));
 
         // Deduplicate against on-screen SSILVB: full weight when the sunlit VPL is off-screen
-        // or occluded from the camera, light fill weight when SSILVB already samples it on-screen.
+        // or occluded from the camera, soft fill weight when SSILVB already samples it on-screen.
         var offscreen_w = 1.0;
         if check_dedup {
             let vpl_world = center + delta;
@@ -243,36 +271,42 @@ fn shadow_map_rsm_bounce(center: vec3<f32>, normal: vec3<f32>, distance: f32,
                     let vpl_cell = clamp(vec2<i32>(vpl_uv * size_f), vec2(0), size_i - 1);
                     let s_d = textureLoad(scene_depth, vpl_cell, 0);
                     if s_d > 0.0 && abs(s_d - vpl_ndc.z) < max(0.0025, 0.12 * vpl_ndc.z) {
-                        offscreen_w = 0.14;
+                        offscreen_w = 0.25;
                     }
                 }
             }
         }
-        flux_sum += n_dot_dir * vpl_align * atten * offscreen_w;
+        // Overhead sun-blocking VPLs under outdoor sky act as transmitting sunlit tree
+        // canopies, casting warm foliage-filtered bounce onto shaded trunks & grass 360 deg.
+        let canopy_sky_gate = smoothstep(0.22, 0.55, sky_level);
+        if d_z < -0.0005 && dir.y > 0.22 && canopy_sky_gate > 0.01 {
+            let can_align = clamp(0.35 + 0.65 * max(dot(frame.light_direction, dir), 0.0), 0.0, 1.0);
+            canopy_flux += n_dot_dir * can_align * atten * offscreen_w * canopy_sky_gate;
+        } else {
+            // Sunlit VPL faces generally toward the sun; weight smoothly by bounce alignment.
+            let vpl_align = clamp(0.28 + 0.72 * max(dot(frame.light_direction, -dir), 0.0), 0.0, 1.0);
+            ground_flux += n_dot_dir * vpl_align * atten * offscreen_w;
+        }
     }
 
-    if flux_sum <= 1e-4 {
+    if ground_flux + canopy_flux <= 1e-4 {
         return vec3(0.0);
     }
-    // Smooth climate-aware bounced ground albedo (golden-ochre deserts, lush green plains/forests,
-    // bright ivory snowfields, neutral warm stone cliffs/caves) modulated by cloud shadows.
-    let temp = clamp(frame.temperature, 0.0, 1.0);
-    let rain_climate = clamp(frame.downfall, 0.0, 1.0);
-    let snow_w = 1.0 - smoothstep(0.05, 0.25, temp);
-    let desert_w = smoothstep(0.75, 1.0, temp) * (1.0 - smoothstep(0.10, 0.40, rain_climate));
-    let lush_albedo = vec3(0.38, 0.46, 0.26);
-    let desert_albedo = vec3(0.72, 0.60, 0.42);
-    let snow_albedo = vec3(0.78, 0.82, 0.88);
-    let cliff_albedo = vec3(0.45, 0.43, 0.41);
-    let outdoor_albedo = mix(mix(lush_albedo, desert_albedo, desert_w), snow_albedo, snow_w);
+    // Temporally smoothed regional ground albedo from sky_lighting (zero biome-border pop),
+    // blended toward neutral stone inside caves/overhangs and modulated by cloud shadows.
+    let reg_alb = regional_ground_albedo();
+    let outdoor_albedo = clamp(reg_alb * 2.2, vec3(0.22, 0.26, 0.18), vec3(0.86));
+    let cliff_albedo = vec3(0.48, 0.46, 0.44);
     let ground_albedo = mix(cliff_albedo, outdoor_albedo, smoothstep(0.10, 0.70, sky_level));
+    let snow_w = 1.0 - smoothstep(0.05, 0.25, frame.temperature);
+    let desert_w = smoothstep(0.75, 1.0, frame.temperature) * (1.0 - smoothstep(0.10, 0.40, frame.downfall));
+    let canopy_albedo_tx = mix(vec3(0.52, 0.66, 0.12), vec3(0.56, 0.54, 0.48), max(snow_w, desert_w));
 
     let cloud_vis = gi_cloud_vis(center);
     // Gate smoothly by sky access near cave mouths so sealed deep caves never leak sunlit RSM.
     let cave_gate = smoothstep(0.02, 0.28, sky_level + 0.14 * smoothstep(0.20, 0.85, frame.eye_light_smooth.y));
-    // Convert sun irradiance * ground albedo to cosine-integrated radiance units (/ pi)
-    // scaled by 2.0x for 3 temporally rotated Vogel taps (energy-identical to 6 taps).
-    return sun_light * (ground_albedo * (1.0 / PHOTON_PI)) * (flux_sum * 0.52 * shadow_fade * cloud_vis * cave_gate);
+    let bounced_rgb = ground_albedo * ground_flux + canopy_albedo_tx * (canopy_flux * 1.25);
+    return sun_light * (bounced_rgb * (1.0 / PHOTON_PI)) * (0.68 * shadow_fade * cloud_vis * cave_gate);
 }
 
 fn post(input: PostInput) -> vec4<f32> {
@@ -313,7 +347,7 @@ fn post(input: PostInput) -> vec4<f32> {
         let up = cross(toward_eye, right);
 
         let near_detail = distance < 22.0;
-        let slices = 1u;
+        let slices = 2u;
         let steps = select(3u, 4u, near_detail);
         let radius = clamp(distance * 0.45, 6.0, 24.0);
         let thickness = clamp(distance * 0.065, 0.75, 4.2);
@@ -385,7 +419,7 @@ fn post(input: PostInput) -> vec4<f32> {
             // Add strictly positive directional color lift in radiance units (/ pi) so
             // overhangs pick up warm sunset / cool sky contrast without washing out noon shadows.
             let sky_delta = max(sky_bent - sky_base, vec3(0.0));
-            total_gi += sky_delta * (0.14 * sky_w * open_vis * dist_fade);
+            total_gi += sky_delta * (0.24 * sky_w * open_vis * dist_fade);
         }
     }
 

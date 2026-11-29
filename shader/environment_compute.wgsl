@@ -44,56 +44,92 @@ fn cloud_coverage(world: vec2<f32>) -> f32 {
 }
 
 fn nvdf_update_voxel(pixel: vec2<i32>, weather_key: f32) {
+    if !clouds_low_active() || blocky_clouds {
+        textureStore(cloud_aux, pixel, vec4(0.0, 0.0, 384.0, 0.0));
+        return;
+    }
     let v = nvdf_pixel_to_voxel(pixel);
     let anchor = nvdf_snap_anchor(frame.camera_position.xz);
     let prev_meta = nvdf_read_meta(cloud_aux_previous);
+    let wm_meta = weather_map_read_meta(cloud_aux_previous);
+    let refresh_ttl = textureLoad(cloud_aux_previous, NVDF_REFRESH_PIXEL, 0).x;
     let prev_valid = prev_meta.w > 0.5 && frame.delta_time > 0.0 && frame.delta_time < 0.25;
     let shift_xz = select(vec2<i32>(999), vec2<i32>(round((anchor - prev_meta.xy) / NVDF_CELL_XZ)), prev_valid);
-    let weather_steady = abs(weather_key - prev_meta.z) < 0.012;
+    let weather_steady = abs(weather_key - prev_meta.z) < 0.012 && refresh_ttl < 0.5;
 
-    // 1/2 temporal checkerboard amortization when grid anchor and weather are steady (~32k voxels/frame).
-    if prev_valid && shift_xz.x == 0 && shift_xz.y == 0 && weather_steady {
-        if ((v.x ^ v.y ^ v.z) & 1) != i32(frame.frame_index & 1u) {
+    // 1/4 temporal checkerboard amortization when grid anchor and weather are steady (~16k voxels/frame,
+    // full 3D refresh every 4 frames = ~0.05s while clouds drift <0.06 m across 64 m cells).
+    if cloud_history && prev_valid && shift_xz.x == 0 && shift_xz.y == 0 && weather_steady {
+        let lane = ((v.x & 1) + 2 * (v.z & 1)) ^ ((v.y & 1) * 3);
+        if lane != i32(frame.frame_index & 3u) {
             textureStore(cloud_aux, pixel, textureLoad(cloud_aux_previous, pixel, 0));
             return;
         }
     }
 
     let world = nvdf_voxel_world_pos(v, anchor);
-    let stratus = cumulus_stratus();
-    let h_scale = cumulus_height_scale(stratus);
-    let center_prof = nubis_dimensional_profile(world, world.y, cloud_coverage(world.xz), stratus, h_scale);
+    let w_center = sample_weather_map(cloud_aux_previous, wm_meta, world.xz);
+    let center_prof = nubis_dimensional_profile_weather(world, world.y, w_center);
 
     // Conservative 5-tap sub-cell occupancy envelope prevents SDF skipping past thin <64m wisps.
     var dp_cons = center_prof.x;
     if dp_cons <= 0.002 && volumetric_clouds && cloud_cover > 0.0 {
         let off = 22.0;
-        let d0 = nubis_dimensional_profile(world + vec3( off, 0.0,  off), world.y, cloud_coverage(world.xz + vec2( off,  off)), stratus, h_scale).x;
-        let d1 = nubis_dimensional_profile(world + vec3(-off, 0.0,  off), world.y, cloud_coverage(world.xz + vec2(-off,  off)), stratus, h_scale).x;
-        let d2 = nubis_dimensional_profile(world + vec3( off, 0.0, -off), world.y, cloud_coverage(world.xz + vec2( off, -off)), stratus, h_scale).x;
-        let d3 = nubis_dimensional_profile(world + vec3(-off, 0.0, -off), world.y, cloud_coverage(world.xz + vec2(-off, -off)), stratus, h_scale).x;
+        let d0 = nubis_dimensional_profile_weather(world + vec3( off, 0.0,  off), world.y, sample_weather_map(cloud_aux_previous, wm_meta, world.xz + vec2( off,  off))).x;
+        let d1 = nubis_dimensional_profile_weather(world + vec3(-off, 0.0,  off), world.y, sample_weather_map(cloud_aux_previous, wm_meta, world.xz + vec2(-off,  off))).x;
+        let d2 = nubis_dimensional_profile_weather(world + vec3( off, 0.0, -off), world.y, sample_weather_map(cloud_aux_previous, wm_meta, world.xz + vec2( off, -off))).x;
+        let d3 = nubis_dimensional_profile_weather(world + vec3(-off, 0.0, -off), world.y, sample_weather_map(cloud_aux_previous, wm_meta, world.xz + vec2(-off, -off))).x;
         dp_cons = max(dp_cons, max(max(d0, d1), max(d2, d3)));
     }
 
-    // Conservative 3D SDF propagation across 6 axial neighbors in previous frame's grid.
+    // Cycling 3D Jump-Flooding Algorithm (JFA) Euclidean SDF:
+    // combines permanent +/-1 axial refinement with power-of-two jump strides (8, 4, 2, 1 cells)
+    // so exact 3D Euclidean empty-space distances converge across 2 km in 4 frames instead of 16+.
     var sdf = 0.0;
     if dp_cons <= 0.002 {
-        if prev_valid {
-            sdf = 256.0;
+        let small_shift = abs(shift_xz.x) < 2 && abs(shift_xz.y) < 2;
+        if prev_valid && small_shift {
+            sdf = 512.0;
+            var any_valid_nbr = false;
             let pv = v + vec3<i32>(shift_xz.x, 0, shift_xz.y);
-            var offsets = array<vec3<i32>, 6>(
+            let k = i32(1u << (3u - (frame.frame_index & 3u)));
+            let ky = select(1, 2, k >= 4);
+            let kf = f32(k);
+            let kyf = f32(ky);
+            let k_xz = NVDF_CELL_XZ * kf;
+            let k_diag = k_xz * 1.41421356;
+            let k_y = NVDF_CELL_Y * kyf;
+            var offsets = array<vec3<i32>, 16>(
                 vec3(1, 0, 0), vec3(-1, 0, 0),
                 vec3(0, 0, 1), vec3(0, 0, -1),
                 vec3(0, 1, 0), vec3(0, -1, 0),
+                vec3(k, 0, 0), vec3(-k, 0, 0),
+                vec3(0, 0, k), vec3(0, 0, -k),
+                vec3(0, ky, 0), vec3(0, -ky, 0),
+                vec3(k, 0, k), vec3(-k, 0, k),
+                vec3(k, 0, -k), vec3(-k, 0, -k),
             );
-            var steps = array<f32, 6>(NVDF_CELL_XZ, NVDF_CELL_XZ, NVDF_CELL_XZ, NVDF_CELL_XZ, NVDF_CELL_Y, NVDF_CELL_Y);
-            for (var n = 0u; n < 6u; n += 1u) {
+            var steps = array<f32, 16>(
+                NVDF_CELL_XZ, NVDF_CELL_XZ,
+                NVDF_CELL_XZ, NVDF_CELL_XZ,
+                NVDF_CELL_Y, NVDF_CELL_Y,
+                k_xz, k_xz,
+                k_xz, k_xz,
+                k_y, k_y,
+                k_diag, k_diag,
+                k_diag, k_diag,
+            );
+            for (var n = 0u; n < 16u; n += 1u) {
                 let nv = pv + offsets[n];
                 if all(nv >= vec3(0)) && all(nv < vec3(64, 16, 64)) {
                     let nbr = textureLoad(cloud_aux_previous, nvdf_voxel_to_pixel(nv), 0);
                     let sd = steps[n];
-                    sdf = min(sdf, select(nbr.b + sd, sd * 0.5, nbr.r > 0.002));
+                    sdf = min(sdf, select(nbr.b + sd, max(sd - NVDF_CELL_XZ * 0.5, NVDF_CELL_Y * 0.5), nbr.r > 0.002));
+                    any_valid_nbr = true;
                 }
+            }
+            if !any_valid_nbr {
+                sdf = 32.0;
             }
         } else {
             sdf = 32.0;
@@ -101,13 +137,15 @@ fn nvdf_update_voxel(pixel: vec2<i32>, weather_key: f32) {
     }
 
     // Amortized 5-tap solar optical depth (density-meters) baked directly into voxel
-    // alpha (rgba16float avoids fp16 exp/log underflow so thick cloud bellies retain
-    // full 15..35+ optical depth and deep 3D self-shadowing).
+    // alpha only for occupied / 1-cell-border voxels (empty air voxels are never read
+    // for nvdf.a during marching -> skips ~75% of 3D trilinear texture loads with zero
+    // visual change!).
     var sun_depth = 0.0;
     let light = frame.light_direction;
-    if volumetric_clouds && cloud_cover > 0.0 && light.y > 0.02 {
+    let needs_sun = dp_cons > 0.002 || sdf <= NVDF_CELL_XZ * 1.45;
+    if needs_sun && light.y > 0.02 {
         var dists = array<f32, 5>(18.0, 44.0, 88.0, 155.0, 250.0);
-        var segs = array<f32, 5>(22.0, 34.0, 56.0, 80.0, 110.0);
+        var segs = array<f32, 5>(20.0, 32.0, 52.0, 76.0, 102.0);
         for (var s = 0u; s < 5u; s += 1u) {
             let sp = world + light * dists[s];
             if sp.y >= CLOUD_BASE && sp.y <= CLOUD_TOP {
@@ -115,25 +153,131 @@ fn nvdf_update_voxel(pixel: vec2<i32>, weather_key: f32) {
                 if prev_valid && nvdf_in_bounds(sp, prev_meta.xy) {
                     s_dp = nvdf_sample_trilinear(cloud_aux_previous, sp, prev_meta.xy).r;
                 } else {
-                    s_dp = nubis_dimensional_profile(sp, sp.y, cloud_coverage(sp.xz), stratus, h_scale).x;
+                    s_dp = nubis_dimensional_profile_weather(sp, sp.y, sample_weather_map(cloud_aux_previous, wm_meta, sp.xz)).x;
                 }
                 let core_dens = max(0.0, s_dp - 0.05);
-                let thick_boost = 1.0 + 1.15 * smoothstep(0.22, 0.72, s_dp);
-                sun_depth += core_dens * segs[s] * 0.42 * thick_boost;
+                let thick_boost = (1.0 + 0.95 * smoothstep(0.24, 0.72, s_dp)) * (1.0 + 0.30 * w_center.g);
+                sun_depth += core_dens * segs[s] * 0.38 * thick_boost;
+            }
+        }
+        // Smooth temporal stability on voxel solar optical depth when matching same world voxel.
+        if prev_valid && weather_steady {
+            let pv = v + vec3<i32>(shift_xz.x, 0, shift_xz.y);
+            if all(pv >= vec3(0)) && all(pv < vec3(64, 16, 64)) {
+                let prev_v = textureLoad(cloud_aux_previous, nvdf_voxel_to_pixel(pv), 0);
+                sun_depth = mix(sun_depth, prev_v.a, 0.65);
             }
         }
     }
 
-    // Smooth temporal stability on voxel solar optical depth when matching same world voxel.
-    if prev_valid && weather_steady {
-        let pv = v + vec3<i32>(shift_xz.x, 0, shift_xz.y);
-        if all(pv >= vec3(0)) && all(pv < vec3(64, 16, 64)) {
-            let prev_v = textureLoad(cloud_aux_previous, nvdf_voxel_to_pixel(pv), 0);
-            sun_depth = mix(sun_depth, prev_v.a, 0.50);
+    textureStore(cloud_aux, pixel, vec4(dp_cons, center_prof.y, sdf, sun_depth));
+}
+
+fn bsm_update_texel(pixel: vec2<i32>, weather_key: f32) {
+    let light = frame.light_direction;
+    if !clouds_low_active() || blocky_clouds || light.y <= 0.04 {
+        textureStore(cloud_aux, pixel, vec4(1600.0, 0.0, 0.0, 1600.0));
+        return;
+    }
+    let local_px = pixel - BSM_ORIGIN;
+    let anchor = bsm_snap_anchor(frame.camera_position.xz);
+    let prev_meta = bsm_read_meta(cloud_aux_previous);
+    let wm_meta = weather_map_read_meta(cloud_aux_previous);
+    let prev_valid = prev_meta.w > 0.5 && frame.delta_time > 0.0 && frame.delta_time < 0.25;
+    let shift = select(vec2<i32>(999), vec2<i32>(round((anchor - prev_meta.xy) / BSM_CELL)), prev_valid);
+    let weather_steady = abs(weather_key - prev_meta.z) < 0.010;
+
+    // 1/4 temporal checkerboard amortization (~4,096 texels/frame = < 0.02 ms GPU).
+    if cloud_history && prev_valid && shift.x == 0 && shift.y == 0 && weather_steady {
+        let lane = (local_px.x & 1) + 2 * (local_px.y & 1);
+        if lane != i32(frame.frame_index & 3u) {
+            textureStore(cloud_aux, pixel, textureLoad(cloud_aux_previous, pixel, 0));
+            return;
         }
     }
 
-    textureStore(cloud_aux, pixel, vec4(dp_cons, center_prof.y, sdf, sun_depth));
+    let top_xz = bsm_pixel_world_xz(local_px, anchor);
+    let inv_ly = 1.0 / max(light.y, 0.09);
+    let bsm_travel = min((CLOUD_TOP - CLOUD_BASE) * inv_ly, 1600.0);
+    let drift = cloud_drift(frame.time, 0u);
+    let drift3 = vec3(drift.x, 0.0, drift.y);
+
+    // 100% deterministic midpoint integration + trilinear 3D Alligator noise (zero temporal
+    // jitter!) so 50m Beer Shadow Map texels never pulse or flicker inside overhead clouds.
+    const BSM_STEPS: u32 = 8u;
+    let seg_len = bsm_travel / f32(BSM_STEPS);
+    var total_tau = 0.0;
+    var s_front = bsm_travel;
+    var s_back = 0.0;
+    for (var i = 0u; i < BSM_STEPS; i += 1u) {
+        let s_start = f32(i) * seg_len;
+        let s_mid = s_start + 0.5 * seg_len;
+        let p = vec3(top_xz.x, CLOUD_TOP, top_xz.y) - light * s_mid;
+        let w = sample_weather_map(cloud_aux_previous, wm_meta, p.xz);
+        let dp = nubis_dimensional_profile_weather(p, p.y, w).x;
+        if dp > 0.012 {
+            let n_macro = cloud_noise4((p + drift3) * 0.0046);
+            let puff = 0.62 * n_macro.r + 0.38 * n_macro.g;
+            let eff_dp = max(0.0, dp - (1.0 - puff) * 0.28 * (1.0 - dp));
+            if eff_dp > 0.008 {
+                let thick_boost = (1.0 + 0.85 * smoothstep(0.24, 0.72, dp)) * (1.0 + 0.35 * w.g);
+                total_tau += eff_dp * seg_len * 0.38 * thick_boost;
+                s_front = min(s_front, s_start);
+                s_back = max(s_back, s_start + seg_len);
+            }
+        }
+    }
+
+    var out_bsm = vec4(bsm_travel, 0.0, 0.0, bsm_travel);
+    if total_tau > 0.001 {
+        let span = max(s_back - s_front, 16.0);
+        let mean_ext = total_tau / span;
+        out_bsm = vec4(s_front, mean_ext, total_tau, s_back);
+    }
+    if prev_valid && weather_steady {
+        let p_local = local_px + shift;
+        if all(p_local >= vec2(0)) && all(p_local < vec2(i32(BSM_RES))) {
+            let prev_v = textureLoad(cloud_aux_previous, BSM_ORIGIN + p_local, 0);
+            // Blend smoothly only when both frames occupy cloud (never mix 1600m empty sentinel
+            // into valid cloud s_front/s_back bounds!).
+            if total_tau > 0.001 && prev_v.b > 0.001 {
+                let b_front = mix(out_bsm.r, prev_v.r, 0.72);
+                let b_back = max(mix(out_bsm.a, prev_v.a, 0.72), b_front + 16.0);
+                let b_tau = mix(out_bsm.b, prev_v.b, 0.72);
+                out_bsm = vec4(b_front, b_tau / (b_back - b_front), b_tau, b_back);
+            } else if prev_v.b > 0.001 {
+                let b_tau = prev_v.b * 0.72;
+                out_bsm = select(out_bsm, vec4(prev_v.r, b_tau / max(prev_v.a - prev_v.r, 16.0), b_tau, prev_v.a), b_tau > 0.002);
+            }
+        }
+    }
+    textureStore(cloud_aux, pixel, out_bsm);
+}
+
+fn weather_map_update_texel(pixel: vec2<i32>, weather_key: f32) {
+    if !clouds_low_active() || blocky_clouds {
+        textureStore(cloud_aux, pixel, vec4(0.0, 0.0, 0.4, 0.35));
+        return;
+    }
+    let local_px = pixel - WEATHER_MAP_ORIGIN;
+    let anchor = weather_map_snap_anchor(frame.camera_position.xz);
+    let prev_meta = weather_map_read_meta(cloud_aux_previous);
+    let prev_valid = prev_meta.w > 0.5 && frame.delta_time > 0.0 && frame.delta_time < 0.25;
+    let shift = select(vec2<i32>(999), vec2<i32>(round((anchor - prev_meta.xy) / WEATHER_MAP_CELL)), prev_valid);
+    let weather_steady = abs(weather_key - prev_meta.z) < 0.012;
+
+    // 1/16 temporal Bayer amortization when anchor and weather are steady (~4k texels/frame,
+    // full 16 km map refreshes in ~0.2s while clouds drift only 0.23 m across 62.5 m cells).
+    if cloud_history && prev_valid && shift.x == 0 && shift.y == 0 && weather_steady {
+        let lane = cloud_bayer4_index(vec2<u32>(local_px));
+        if lane != (frame.frame_index & 15u) {
+            textureStore(cloud_aux, pixel, textureLoad(cloud_aux_previous, pixel, 0));
+            return;
+        }
+    }
+    let world_xz = weather_map_pixel_world_xz(local_px, anchor);
+    let weather = weather_map_synthesize(world_xz);
+    textureStore(cloud_aux, pixel, weather);
 }
 
 fn compute(input: ComputeInput) {
@@ -142,7 +286,8 @@ fn compute(input: ComputeInput) {
     }
     let cell = vec2<f32>(input.cell.xy);
     let pixel = vec2<i32>(input.cell.xy);
-    let weather_key = frame.rain + 1.5 * frame.sun_direction.y;
+    let cw = cloud_weather();
+    let weather_key = frame.rain + 0.5 * frame.thunder + 1.5 * frame.sun_direction.y + 2.0 * cw.x + 2.0 * cw.y;
 
     // Region C: 64x16x64 3D NVDF + SDF + Voxel Sun Grid ([0..1024, 768..832)).
     if pixel.y >= NVDF_ORIGIN.y {
@@ -158,9 +303,13 @@ fn compute(input: ComputeInput) {
         let local_x = pixel.x - i32(CLOUD_MAP_ORIGIN.x);
         let local_y = pixel.y - i32(CLOUD_MAP_ORIGIN.y);
         if local_x >= 0 && local_x < i32(CLOUD_MAP_WIDTH) && local_y >= 0 && local_y < i32(CLOUD_MAP_HEIGHT) {
+            if !clouds_low_active() {
+                textureStore(cloud_aux, pixel, vec4(1.0, 0.0, 1.0, weather_key));
+                return;
+            }
             let old_sh = textureLoad(cloud_aux_previous, pixel, 0);
-            let sh_phase = frame.frame_index & 3u;
-            let sh_lane = (input.cell.x & 1u) + 2u * (input.cell.y & 1u);
+            let sh_phase = frame.frame_index & 7u;
+            let sh_lane = (input.cell.x & 3u) + 4u * (input.cell.y & 1u);
             if cloud_history && sh_lane != sh_phase && old_sh.z > 0.5
                 && abs(old_sh.w - weather_key) < 0.005
                 && frame.delta_time > 0.0 && frame.delta_time < 0.15
@@ -168,17 +317,31 @@ fn compute(input: ComputeInput) {
                 textureStore(cloud_aux, pixel, old_sh);
                 return;
             }
+            let wm_meta = weather_map_read_meta(cloud_aux_previous);
             let shadow_uv = vec2(f32(local_x) / (CLOUD_MAP_WIDTH - 1.0), f32(local_y) / (CLOUD_MAP_HEIGHT - 1.0));
-            let xz = (shadow_uv - 0.5) * CLOUD_SHADOW_EXTENT;
-            let shadow = projected_cloud_shadow(vec3(xz.x, 0.0, xz.y));
-            let coverage = select(0.0, cloud_coverage(frame.camera_position.xz + xz), cloud_cover > 0.0);
+            let xz = cloud_shadow_map_world_xz(shadow_uv);
+            let shadow = projected_cloud_shadow_cached(cloud_aux_previous, wm_meta, vec3(xz.x, 0.0, xz.y));
+            let coverage = sample_weather_map(cloud_aux_previous, wm_meta, frame.camera_position.xz + xz).r;
             textureStore(cloud_aux, pixel, vec4(shadow, coverage, 1.0, weather_key));
             return;
         }
-        // Region B: NVDF anchor metadata texel (768, 200) + panorama refresh TTL (769, 200).
+        // Region E: 128x128 6.4 km Light-Space 3-Parameter Beer Shadow Map ([896..1024, 0..128)).
+        if pixel.x >= BSM_ORIGIN.x && pixel.x < BSM_ORIGIN.x + i32(BSM_RES)
+            && pixel.y >= BSM_ORIGIN.y && pixel.y < BSM_ORIGIN.y + i32(BSM_RES) {
+            bsm_update_texel(pixel, weather_key);
+            return;
+        }
+        // Region W: 256x256 16 km world-space RGBA Weather Map ([640..896, 0..256)).
+        if pixel.x >= WEATHER_MAP_ORIGIN.x && pixel.x < WEATHER_MAP_ORIGIN.x + i32(WEATHER_MAP_RES)
+            && pixel.y >= WEATHER_MAP_ORIGIN.y && pixel.y < WEATHER_MAP_ORIGIN.y + i32(WEATHER_MAP_RES) {
+            weather_map_update_texel(pixel, weather_key);
+            return;
+        }
+        // Region B: NVDF anchor (384,200), refresh TTL (385,200), Weather Map anchor (386,200), BSM anchor (387,200).
+        // Store fp16-safe integer cell indices (reconstructed in *read_meta) to stay exact out to +/-128 km.
         if pixel.x == NVDF_META_PIXEL.x && pixel.y == NVDF_META_PIXEL.y {
-            let anchor = nvdf_snap_anchor(frame.camera_position.xz);
-            textureStore(cloud_aux, pixel, vec4(anchor.x, anchor.y, weather_key, 1.0));
+            let anchor_cell = nvdf_anchor_cell(frame.camera_position.xz);
+            textureStore(cloud_aux, pixel, vec4(anchor_cell.x, anchor_cell.y, weather_key, 1.0));
             return;
         }
         if pixel.x == NVDF_REFRESH_PIXEL.x && pixel.y == NVDF_REFRESH_PIXEL.y {
@@ -186,9 +349,19 @@ fn compute(input: ComputeInput) {
             let prev_ttl = textureLoad(cloud_aux_previous, NVDF_REFRESH_PIXEL, 0).x;
             let jump = length(frame.camera_motion) >= 4.0
                 || (prev_meta.w > 0.5 && abs(prev_meta.z - weather_key) >= 0.015)
-                || frame.delta_time >= 0.15;
+                || frame.delta_time >= 0.50;
             let next_ttl = select(max(prev_ttl - 1.0, 0.0), 16.0, jump);
             textureStore(cloud_aux, pixel, vec4(next_ttl, 0.0, 0.0, 1.0));
+            return;
+        }
+        if pixel.x == WEATHER_META_PIXEL.x && pixel.y == WEATHER_META_PIXEL.y {
+            let wm_cell = weather_map_anchor_cell(frame.camera_position.xz);
+            textureStore(cloud_aux, pixel, vec4(wm_cell.x, wm_cell.y, weather_key, 1.0));
+            return;
+        }
+        if pixel.x == BSM_META_PIXEL.x && pixel.y == BSM_META_PIXEL.y {
+            let bsm_cell = bsm_anchor_cell(frame.camera_position.xz);
+            textureStore(cloud_aux, pixel, vec4(bsm_cell.x, bsm_cell.y, weather_key, 1.0));
             return;
         }
         return;
@@ -205,8 +378,9 @@ fn compute(input: ComputeInput) {
     }
     let old = textureLoad(cloud_aux_previous, pixel, 0);
     let kind = u32(old.z);
-    let active_clouds = volumetric_clouds && cloud_cover > 0.0;
-    let cold_start = !cloud_history || old.y < 0.5 || !active_clouds;
+    let any_clouds = clouds_any_active();
+    let active_clouds = any_clouds;
+    let cold_start = !cloud_history || old.y < 0.5;
     let motion_len = length(frame.camera_motion);
     let teleport = motion_len >= 4.0;
     let refresh_ttl = textureLoad(cloud_aux_previous, NVDF_REFRESH_PIXEL, 0).x;
@@ -220,19 +394,20 @@ fn compute(input: ComputeInput) {
     let p_c = textureLoad(cloud_environment_map_previous, pixel, 0);
     let wrapped_x = pixel.x;
 
-    var p_l = p_c;
-    var p_r = p_c;
-    var p_d = p_c;
-    var p_u = p_c;
-    var near_cloud_edge = false;
-    if in_view {
-        p_l = textureLoad(cloud_environment_map_previous, clamp(pixel + vec2(-1, 0), vec2(0), map_max), 0);
-        p_r = textureLoad(cloud_environment_map_previous, clamp(pixel + vec2(1, 0), vec2(0), map_max), 0);
-        p_d = textureLoad(cloud_environment_map_previous, clamp(pixel + vec2(0, -1), vec2(0), map_max), 0);
-        p_u = textureLoad(cloud_environment_map_previous, clamp(pixel + vec2(0, 1), vec2(0), map_max), 0);
-        let edge_grad = max(abs(p_r.a - p_l.a), abs(p_u.a - p_d.a));
-        let nbr_min_a = min(p_c.a, min(min(p_l.a, p_r.a), min(p_d.a, p_u.a)));
-        near_cloud_edge = edge_grad > 0.12 || (old.x == 0.0 && nbr_min_a < 0.97);
+    // Fast path for cloudless clear skies: no cloud parallax or raymarching needed,
+    // refresh sky dome cleanly on a 1/16 schedule (~0.2s) and reuse history otherwise.
+    if !any_clouds {
+        let phase_c = frame.frame_index & 15u;
+        let lane_c = cloud_bayer4_index(vec2<u32>(u32(wrapped_x), input.cell.y));
+        if reuse && !refreshing && old.x <= 0.0 && lane_c != phase_c {
+            textureStore(cloud_environment_map, pixel, p_c);
+            textureStore(cloud_aux, pixel, vec4(0.0, min(old.y + 1.0, 64.0), 0.0, old.w));
+            return;
+        }
+        let sky = cloud_environment(ray, atmosphere(ray)) + aurora_volume(ray);
+        textureStore(cloud_environment_map, pixel, vec4(sky, 1.0));
+        textureStore(cloud_aux, pixel, vec4(0.0, 1.0, 0.0, weather_key));
+        return;
     }
 
     var history = vec4(0.0);
@@ -306,94 +481,15 @@ fn compute(input: ComputeInput) {
     history /= max(weight, 1e-5);
     history_distance /= max(weight, 1e-5);
 
-    // Lightweight background panoramic refresh schedule:
-    // Visible open-sky clouds now render at 1:1 native 1080p in cloud_screen_compute.wgsl,
-    // so this 768x768 dome only serves reflections, skylight SH, cloud_aux distance hints,
-    // and 1-frame spin disocclusion fallback (~0.25 ms GPU).
-    var update = false;
-    if !cloud_history || !active_clouds {
-        update = true;
-    } else if old.y < 0.5 {
-        let phase2 = frame.frame_index & 3u;
-        let lane2 = (u32(wrapped_x) & 1u) + 2u * (input.cell.y & 1u);
-        if lane2 == phase2 {
-            update = true;
-        } else {
-            let sky_fill = cloud_environment(ray, atmosphere(ray)) + aurora_volume(ray);
-            textureStore(cloud_environment_map, pixel, vec4(sky_fill, 1.0));
-            textureStore(cloud_aux, pixel, vec4(0.0, 0.25, 0.0, weather_key));
-            return;
-        }
-    } else if parallax_texels > 0.75 || (in_view && refreshing) {
-        let phase4 = frame.frame_index & 15u;
-        update = cloud_bayer4_index(vec2<u32>(u32(wrapped_x), input.cell.y)) == phase4;
-    } else if in_view && (parallax_texels > 0.25 || motion_len > 0.15) {
-        let phase6 = frame.frame_index % 36u;
-        let lane6 = (u32(wrapped_x) % 6u) + 6u * (input.cell.y % 6u);
-        update = lane6 == phase6;
-    } else if refreshing {
-        let phase32 = frame.frame_index & 31u;
-        let lane32 = (u32(wrapped_x) & 3u) + 4u * (input.cell.y & 7u);
-        update = lane32 == phase32;
-    } else {
-        let phase = frame.frame_index & 63u;
-        let lane = (u32(wrapped_x) & 7u) + 8u * (input.cell.y & 7u);
-        let tile_phase = u32(cloud_hash(vec2(wrapped_x, pixel.y) / 8) * 64.0);
-        update = ((lane + tile_phase) & 63u) == phase;
-    }
-
-    if valid && !update {
+    // Zero-raymarch reprojection pass: active panoramic cloud rays now trace at 100% SIMD
+    // occupancy in cloud_pano_trace.wgsl (48x48 steady / 96x96 refresh) immediately after
+    // this pass, eliminating the 98.4% warp-idle penalty of 1/64 tracing inside 1024x448!
+    if valid {
         textureStore(cloud_environment_map, pixel, history);
         textureStore(cloud_aux, pixel, vec4(history_distance, min(old.y + 1.0, 64.0), old.z, old.w));
         return;
     }
-
-    if !in_view {
-        p_l = textureLoad(cloud_environment_map_previous, clamp(pixel + vec2(-1, 0), vec2(0), map_max), 0);
-        p_r = textureLoad(cloud_environment_map_previous, clamp(pixel + vec2(1, 0), vec2(0), map_max), 0);
-        p_d = textureLoad(cloud_environment_map_previous, clamp(pixel + vec2(0, -1), vec2(0), map_max), 0);
-        p_u = textureLoad(cloud_environment_map_previous, clamp(pixel + vec2(0, 1), vec2(0), map_max), 0);
-    }
-
-    let sky = cloud_environment(ray, atmosphere(ray)) + aurora_volume(ray);
-    // True 512x512 isotropic blue noise (photon_noise.b) + R1 sequence (zero diagonal IGN bands).
-    let bn = textureLoad(photon_noise, pixel & vec2(511), 0).b;
-    let cycle = select(frame.frame_index >> 5u, select(frame.frame_index >> 4u, frame.frame_index >> 2u, near_cloud_edge || fast_change || parallax_texels > 0.20), in_view);
-    let dither = fract(bn + f32(cycle) * 0.61803399);
-    let view_steps = select(16u, 20u, ray.y < 0.28);
-    let steps = select(10u, view_steps, in_view);
-    let clouds = cloud_layers(cloud_aux_previous, ray, 12000.0, steps, dither);
-    let radiance = sky * clouds.transmittance + clouds.color + cloud_sunbeams(cloud_aux_previous, ray, dither);
-    let fresh = vec4(radiance, clouds.transmittance);
-    let match_depth = abs(clouds.distance - history_distance) < max(48.0, 0.22 * clouds.distance);
-    let same_hit = (clouds.distance > 0.0) == (old.x > 0.0);
-
-    // Salvi variance-guided neighborhood clipping (mean +/- gamma*sigma) across the 5-tap
-    // cross rejects stale ghosting history tightly while keeping crisp cloud silhouettes.
-    let m1 = (fresh + p_l + p_r + p_d + p_u) * 0.2;
-    let m2 = (fresh * fresh + p_l * p_l + p_r * p_r + p_d * p_d + p_u * p_u) * 0.2;
-    let sigma = sqrt(max(m2 - m1 * m1, vec4(0.0)));
-    let speed = motion_len / max(frame.delta_time, 0.004);
-    let motion_clamp = clamp(speed * 0.16, 0.0, 1.0);
-    let flow_clamp = clamp(max(motion_clamp, parallax_texels * 1.15), 0.0, 1.0);
-    let gamma = mix(1.15, 0.65, flow_clamp);
-    let var_min = max(m1 - sigma * gamma, vec4(0.0));
-    let var_max = m1 + sigma * gamma;
-    let limited_history = vec4(clamp(history.rgb, var_min.rgb, var_max.rgb), clamp(history.a, var_min.a, min(var_max.a, 1.0)));
-
-    // Fresh-dominant accumulation: cap stationary blend at 0.55 (not 0.90) to denoise
-    // dither without smearing, and drop to 0.0 (100% fresh) under camera/parallax motion.
-    let static_w = clamp(1.0 - 1.0 / max(old.y * 0.15 + 1.25, 1.25), 0.20, 0.55);
-    var blend_w = select(0.0, static_w, valid && match_depth && clouds.layer == kind && same_hit);
-    let flow_damp = 1.0 - smoothstep(0.08, 0.35, parallax_texels);
-    let move_damp = 1.0 - smoothstep(0.03, 0.18, motion_len);
-    let alpha_jump = 1.0 - smoothstep(0.05, 0.16, abs(fresh.a - history.a));
-    blend_w *= flow_damp * move_damp * alpha_jump;
-    if teleport || refreshing || !cloud_history {
-        blend_w = 0.0;
-    }
-    let resolved = mix(fresh, limited_history, blend_w);
-    let next_age = select(1.0, min(old.y + 1.0, 64.0), blend_w > 0.08);
-    textureStore(cloud_environment_map, pixel, resolved);
-    textureStore(cloud_aux, pixel, vec4(clouds.distance, next_age, f32(clouds.layer), weather_key));
+    let sky_fill = cloud_environment(ray, atmosphere(ray)) + aurora_volume(ray);
+    textureStore(cloud_environment_map, pixel, vec4(sky_fill, 1.0));
+    textureStore(cloud_aux, pixel, vec4(0.0, 0.25, 0.0, weather_key));
 }

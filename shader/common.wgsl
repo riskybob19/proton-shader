@@ -24,14 +24,18 @@ fn photon_dampen(x: f32) -> f32 {
 
 // Smooth Reinhard-HDR and normalized-distance packing for rgba8unorm history resources
 // (preserves HDR range up to ~124x while halving render-size resource budget).
+// Perceptual sqrt-compressed HDR8 packing: ~8x finer precision in [0.0005, 0.05]
+// so subtle multi-bounce GI, canopy transmission, and dark reflections never
+// stall or quantize to zero under 8-bit temporal EMA, while preserving ~92x HDR range.
 fn pack_hdr8(rgb: vec3<f32>) -> vec3<f32> {
     let c = max(rgb, vec3(0.0));
-    return c / (c + vec3(1.0));
+    return sqrt(c / (c + vec3(1.5)));
 }
 
 fn unpack_hdr8(rgb: vec3<f32>) -> vec3<f32> {
     let c = clamp(rgb, vec3(0.0), vec3(0.992));
-    return c / (vec3(1.0) - c);
+    let c2 = c * c;
+    return (c2 * 1.5) / (vec3(1.0) - c2);
 }
 
 fn pack_dist8(d: f32) -> f32 {
@@ -68,6 +72,63 @@ fn photon_phase(cosine: f32, anisotropy: f32) -> f32 {
     return PHOTON_ISOTROPIC * (1.0 - g2) * (inv_s * inv_s * inv_s);
 }
 
+// Jendersie & d'Eon (SIGGRAPH 2023) analytical Draine phase function (shared across
+// clouds, atmosphere aerosols, air fog halos, and snow/ice subsurface scattering).
+fn draine_phase(cosine: f32, g: f32, alpha: f32) -> f32 {
+    let g2 = g * g;
+    let d = max(1.0 + g2 - 2.0 * g * cosine, 1e-4);
+    let inv_s = inverseSqrt(d);
+    let hg = PHOTON_ISOTROPIC * (1.0 - g2) * (inv_s * inv_s * inv_s);
+    return hg * ((1.0 + alpha * cosine * cosine) / (1.0 + alpha * (1.0 + 2.0 * g2) * (1.0 / 3.0)));
+}
+
+// Fast scalar reversed-Z depth to positive linear view-space Z (sign-proof).
+fn linear_z(depth: f32) -> f32 {
+    let p = frame.projection_inverse;
+    let z = p[2].z * depth + p[3].z;
+    let w = p[2].w * depth + p[3].w;
+    return abs(z) / max(abs(w), 1e-6);
+}
+
+fn cloud_hash(cell: vec2<i32>) -> f32 {
+    // Preserve the lattice coordinates on both sides of the world origin.
+    let bits = bitcast<vec2<u32>>(cell);
+    var hash = (bits.x * 0x8da6b343u) ^ (bits.y * 0xd8163841u) ^ 0x9e3779b9u;
+    hash = (hash ^ (hash >> 16u)) * 0x7feb352du;
+    return f32((hash ^ (hash >> 15u)) >> 8u) * (1.0 / 16777216.0);
+}
+
+// Nubis3 primary convective cloud layer altitude bounds (shared across cloud, fog, and material stages).
+const CLOUD_BASE: f32 = 183.0;
+const CLOUD_TOP: f32 = 423.0;
+
+fn cloud_noise(position: vec2<f32>) -> vec3<f32> {
+    let cell = vec2<i32>(floor(position));
+    let f = fract(position);
+    let w = f * f * (3.0 - 2.0 * f);
+    let dw = 6.0 * f * (1.0 - f);
+    let lower_left = cloud_hash(cell);
+    let upper_left = cloud_hash(cell + vec2(0, 1));
+    let lower_delta = cloud_hash(cell + vec2(1, 0)) - lower_left;
+    let upper_delta = cloud_hash(cell + vec2(1, 1)) - upper_left;
+    let lower = lower_left + w.x * lower_delta;
+    let upper = upper_left + w.x * upper_delta;
+    return vec3(
+        mix(lower, upper, w.y),
+        mix(lower_delta, upper_delta, w.y) * dw.x,
+        (upper - lower) * dw.y,
+    );
+}
+
+// 32x32x16 x 4-channel Spatiotemporal Blue Noise (Wolfe et al., SIGGRAPH 2022)
+// packed as 4x4 tiles of 32x32 in L1-resident 128x128 RGBA stbn_noise.
+fn sample_stbn(pixel: vec2<i32>, t_index: u32) -> vec4<f32> {
+    let slice = t_index & 15u;
+    let tile = vec2<i32>(i32(slice & 3u) * 32, i32(slice >> 2u) * 32);
+    let local = pixel & vec2<i32>(31);
+    return textureLoad(stbn_noise, tile + local, 0);
+}
+
 struct PhotonDaylight {
     sunrise: f32,
     noon: f32,
@@ -97,7 +158,11 @@ fn weather_cycle() -> f32 {
 
 const FOREST_FOG_CELL = vec2(4, SKY_LIGHT_ROW);
 const CLOUD_WEATHER_CELL = vec2(3, SKY_LIGHT_ROW);
-const EXPOSURE_CELL = vec2(5, SKY_LIGHT_ROW);
+const CLIMATE_CELL = vec2(5, SKY_LIGHT_ROW);
+const GROUND_ALBEDO_CELL = vec2(6, SKY_LIGHT_ROW);
+const FOG_PARAMS_A_CELL = vec2(7, SKY_LIGHT_ROW);
+const FOG_PARAMS_B_CELL = vec2(8, SKY_LIGHT_ROW);
+const FOG_PARAMS_C_CELL = vec2(9, SKY_LIGHT_ROW);
 
 // Approximate pigment filtering along the longer diffuse paths within a canopy.
 // High-albedo canopies (e.g. cherry blossoms, pale oak) also experience stronger
@@ -146,13 +211,13 @@ fn lunar_brightness() -> f32 {
     return 0.12 + 0.88 * (0.5 + 0.5 * cos(f32(frame.moon_phase) * TAU / 8.0));
 }
 
+override cloud_cover: f32 = 0.55;
 override underwater_fog: bool = true;
 override wave_strength: f32 = 0.5;
 override water_caustics: bool = true;
 override biome_water_tint: bool = true;
 override ssilvb_gi: bool = true;
 override gi_rsm_bounce: bool = true;
-override blocklight_mode: u32 = 2u;
 
 fn use_underwater_fog() -> bool {
     return underwater_fog && frame.dimension == 0 && frame.eye_in == 1u

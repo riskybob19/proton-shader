@@ -3,12 +3,16 @@ override atmosphere_model: u32 = 0u;
 
 // 8-wavelength (400, 445, 490, 535 | 575, 610, 650, 700 nm) physical atmosphere cross-sections (km^-1):
 //  - Bucholtz (1995) Rayleigh scattering (~lambda^-4.08, H_R = 8.4 km)
-//  - Angstrom continental Mie aerosol extinction (~lambda^-0.85, H_M = 1.25 km, albedo = 0.90)
+//  - Two-layer Tropospheric Mie aerosols:
+//      1) Atmospheric Boundary Layer (ABL) coarse/hygroscopic mode (~lambda^-0.58, H = 0.72 km, albedo = 0.92)
+//      2) Free-troposphere fine background mode (~lambda^-1.35, H = 3.40 km, albedo = 0.88)
 //  - Brion-Daumont-Malicet / Serdyuchenko Chappuis Ozone (O3, 300 DU, tent profile 10..40 km peak 25 km)
 const SPEC_BETA_R_LO = vec4<f32>(0.045467, 0.029430, 0.019866, 0.013881);
 const SPEC_BETA_R_HI = vec4<f32>(0.010343, 0.008127, 0.006272, 0.004636);
-const SPEC_BETA_M_LO = vec4<f32>(0.001901, 0.001736, 0.001600, 0.001484);
-const SPEC_BETA_M_HI = vec4<f32>(0.001396, 0.001328, 0.001258, 0.001181);
+const SPEC_BETA_M_ABL_LO = vec4<f32>(0.001733, 0.001629, 0.001540, 0.001463);
+const SPEC_BETA_M_ABL_HI = vec4<f32>(0.001403, 0.001356, 0.001307, 0.001252);
+const SPEC_BETA_M_FREE_LO = vec4<f32>(0.002213, 0.001916, 0.001682, 0.001495);
+const SPEC_BETA_M_FREE_HI = vec4<f32>(0.001356, 0.001252, 0.001149, 0.001039);
 const SPEC_BETA_O_LO = vec4<f32>(0.000006, 0.000100, 0.000551, 0.001741);
 const SPEC_BETA_O_HI = vec4<f32>(0.003019, 0.003100, 0.001534, 0.000551);
 
@@ -24,8 +28,10 @@ const SPEC_M2020_B_HI = vec4<f32>(-0.008163, -0.001224,  0.000106, -0.000033);
 const SPEC_R_EARTH: f32 = 6371.0;
 const SPEC_R_TOP: f32 = 6481.0;
 const SPEC_H_R: f32 = 8.4;
-const SPEC_H_M: f32 = 1.25;
-const SPEC_MIE_ALBEDO: f32 = 0.90;
+const SPEC_H_M_ABL: f32 = 0.72;
+const SPEC_H_M_FREE: f32 = 3.40;
+const SPEC_MIE_ABL_ALBEDO: f32 = 0.92;
+const SPEC_MIE_FREE_ALBEDO: f32 = 0.88;
 
 struct Spec8 {
     lo: vec4<f32>,
@@ -45,6 +51,63 @@ fn spec8_to_rec2020(s: Spec8) -> vec3<f32> {
     ), vec3(0.0));
 }
 
+// Smooth partition-of-unity projection of linear Rec.709 ground albedo onto Proton's 8 wavelengths.
+fn rgb_to_spec8_albedo(rgb: vec3<f32>) -> Spec8 {
+    let lo = vec4(
+        rgb.b,
+        rgb.b,
+        0.55 * rgb.b + 0.45 * rgb.g,
+        0.10 * rgb.b + 0.85 * rgb.g + 0.05 * rgb.r,
+    );
+    let hi = vec4(
+        0.55 * rgb.g + 0.45 * rgb.r,
+        0.15 * rgb.g + 0.85 * rgb.r,
+        rgb.r,
+        rgb.r,
+    );
+    return Spec8(clamp(lo, vec4(0.02), vec4(0.90)), clamp(hi, vec4(0.02), vec4(0.90)));
+}
+
+// Regional lithosphere ground-bounce albedo target (linear Rec.709) driven by biome climate,
+// snowfall, alpine elevation, and surface wetness darkening.
+fn ground_albedo_target() -> vec3<f32> {
+    let temp = frame.temperature;
+    let down = frame.downfall;
+    let snow_temp = 1.0 - smoothstep(0.02, 0.20, temp);
+    let snow_precip = select(0.0, smoothstep(0.05, 0.55, max(frame.rain, frame.wetness)), frame.precipitation == 2u);
+    let high_peak_snow = smoothstep(130.0, 195.0, frame.camera_position.y) * (1.0 - smoothstep(0.25, 0.65, temp));
+    let w_snow = clamp(max(max(snow_temp, snow_precip * 0.75), high_peak_snow * 0.70), 0.0, 1.0);
+    let w_arid = smoothstep(0.75, 1.35, temp) * (1.0 - smoothstep(0.05, 0.35, down));
+    let w_lush = smoothstep(0.65, 0.95, down) * smoothstep(0.45, 0.90, temp);
+    let wet_darken = mix(1.0, 0.78, frame.wetness * (1.0 - w_snow));
+
+    var alb = vec3(0.14, 0.17, 0.10);
+    alb = mix(alb, vec3(0.08, 0.13, 0.06), w_lush * 0.80);
+    alb = mix(alb, vec3(0.42, 0.34, 0.22), w_arid);
+    alb = mix(alb, vec3(0.74, 0.79, 0.86), w_snow);
+    return alb * wet_darken;
+}
+
+// Temporally smoothed & rate-limited ground albedo (tau = 16s) so flying across biome borders never pops.
+fn ground_albedo_cell() -> vec4<f32> {
+    let target_alb = ground_albedo_target();
+    let prev = textureLoad(sky_lighting_previous, GROUND_ALBEDO_CELL, 0);
+    let valid_prev = frame.delta_time > 0.0 && frame.delta_time < 0.50 && prev.a > 0.5;
+    if !valid_prev {
+        return vec4(target_alb, 1.0);
+    }
+    let alpha = 1.0 - exp(-frame.delta_time / 16.0);
+    let raw = mix(prev.rgb, target_alb, alpha);
+    let max_step = vec3(0.06 * frame.delta_time);
+    let smooth_alb = prev.rgb + clamp(raw - prev.rgb, -max_step, max_step);
+    return vec4(smooth_alb, 1.0);
+}
+
+fn regional_ground_albedo_prev() -> vec3<f32> {
+    let prev = textureLoad(sky_lighting_previous, GROUND_ALBEDO_CELL, 0);
+    return select(ground_albedo_target(), prev.rgb, prev.a > 0.5);
+}
+
 fn spec_ray_sphere_exit(r: f32, mu: f32, radius: f32) -> f32 {
     let b = r * mu;
     let disc = b * b - (r * r - radius * radius);
@@ -59,16 +122,20 @@ fn spec_hits_ground(r: f32, mu: f32) -> bool {
     return mu < 0.0 && (r * r * (1.0 - mu * mu)) < (r_g * r_g);
 }
 
-fn spec_densities(h: f32) -> vec3<f32> {
+// Returns vec4(rayleigh, abl_mie, free_troposphere_mie, ozone).
+fn spec_densities(h: f32) -> vec4<f32> {
     let hc = max(h, 0.0);
-    return vec3(
+    return vec4(
         exp(-hc * (1.0 / SPEC_H_R)),
-        exp(-hc * (1.0 / SPEC_H_M)),
+        exp(-hc * (1.0 / SPEC_H_M_ABL)),
+        exp(-hc * (1.0 / SPEC_H_M_FREE)),
         max(0.0, 1.0 - abs(h - 25.0) * (1.0 / 15.0)),
     );
 }
 
-fn spec_solar_transmittance(r: f32, mu_s: f32, beta_m_lo: vec4<f32>, beta_m_hi: vec4<f32>) -> Spec8 {
+fn spec_solar_transmittance(r: f32, mu_s: f32,
+    beta_abl_lo: vec4<f32>, beta_abl_hi: vec4<f32>,
+    beta_free_lo: vec4<f32>, beta_free_hi: vec4<f32>) -> Spec8 {
     if spec_hits_ground(r, mu_s) {
         return Spec8(vec4(0.0), vec4(0.0));
     }
@@ -76,7 +143,7 @@ fn spec_solar_transmittance(r: f32, mu_s: f32, beta_m_lo: vec4<f32>, beta_m_hi: 
     if dist <= 0.0 {
         return Spec8(vec4(1.0), vec4(1.0));
     }
-    var tau = vec3(0.0);
+    var tau = vec4(0.0);
     var t_prev = 0.0;
     for (var i = 1u; i <= 6u; i += 1u) {
         let u = f32(i) * (1.0 / 6.0);
@@ -87,37 +154,52 @@ fn spec_solar_transmittance(r: f32, mu_s: f32, beta_m_lo: vec4<f32>, beta_m_hi: 
         let rp = sqrt(r * r + tm * tm + 2.0 * r * tm * mu_s);
         tau += spec_densities(rp - SPEC_R_EARTH) * dt;
     }
-    let od_lo = SPEC_BETA_R_LO * tau.x + beta_m_lo * tau.y + SPEC_BETA_O_LO * tau.z;
-    let od_hi = SPEC_BETA_R_HI * tau.x + beta_m_hi * tau.y + SPEC_BETA_O_HI * tau.z;
+    let od_lo = SPEC_BETA_R_LO * tau.x + beta_abl_lo * tau.y + beta_free_lo * tau.z + SPEC_BETA_O_LO * tau.w;
+    let od_hi = SPEC_BETA_R_HI * tau.x + beta_abl_hi * tau.y + beta_free_hi * tau.z + SPEC_BETA_O_HI * tau.w;
     return Spec8(exp(-od_lo), exp(-od_hi));
 }
 
 // Hillaire (EGSR 2020) spectral isotropic multi-scattering transfer function Psi_ms(h, mu_s)
-// evaluated across all 8 wavelengths with stratospheric twilight upper-atmosphere illumination.
+// evaluated across all 8 wavelengths with two-layer tropospheric Mie, spatially varying
+// lithosphere ground-bounce albedo, and stratospheric twilight upper-atmosphere illumination.
 fn spec_hillaire_ms(r: f32, mu_s: f32, t_sun: Spec8,
-    beta_m_lo: vec4<f32>, beta_m_hi: vec4<f32>,
-    beta_ms_lo: vec4<f32>, beta_ms_hi: vec4<f32>) -> Spec8 {
+    beta_abl_lo: vec4<f32>, beta_abl_hi: vec4<f32>,
+    beta_abl_s_lo: vec4<f32>, beta_abl_s_hi: vec4<f32>,
+    beta_free_lo: vec4<f32>, beta_free_hi: vec4<f32>,
+    beta_free_s_lo: vec4<f32>, beta_free_s_hi: vec4<f32>,
+    gnd_spec: Spec8) -> Spec8 {
     let h = max(r - SPEC_R_EARTH, 0.0);
     let er = exp(-h * (1.0 / SPEC_H_R));
-    let em = exp(-h * (1.0 / SPEC_H_M));
+    let ea = exp(-h * (1.0 / SPEC_H_M_ABL));
+    let ef = exp(-h * (1.0 / SPEC_H_M_FREE));
     let o_up = max(0.0, 15.0 - max(h - 10.0, 0.0) * 0.5);
 
-    let tau_up_lo = SPEC_BETA_R_LO * (SPEC_H_R * er) + beta_m_lo * (SPEC_H_M * em) + SPEC_BETA_O_LO * o_up;
-    let tau_up_hi = SPEC_BETA_R_HI * (SPEC_H_R * er) + beta_m_hi * (SPEC_H_M * em) + SPEC_BETA_O_HI * o_up;
-    let sca_up_lo = SPEC_BETA_R_LO * (SPEC_H_R * er) + beta_ms_lo * (SPEC_H_M * em);
-    let sca_up_hi = SPEC_BETA_R_HI * (SPEC_H_R * er) + beta_ms_hi * (SPEC_H_M * em);
+    let tau_up_lo = SPEC_BETA_R_LO * (SPEC_H_R * er) + beta_abl_lo * (SPEC_H_M_ABL * ea)
+        + beta_free_lo * (SPEC_H_M_FREE * ef) + SPEC_BETA_O_LO * o_up;
+    let tau_up_hi = SPEC_BETA_R_HI * (SPEC_H_R * er) + beta_abl_hi * (SPEC_H_M_ABL * ea)
+        + beta_free_hi * (SPEC_H_M_FREE * ef) + SPEC_BETA_O_HI * o_up;
+    let sca_up_lo = SPEC_BETA_R_LO * (SPEC_H_R * er) + beta_abl_s_lo * (SPEC_H_M_ABL * ea)
+        + beta_free_s_lo * (SPEC_H_M_FREE * ef);
+    let sca_up_hi = SPEC_BETA_R_HI * (SPEC_H_R * er) + beta_abl_s_hi * (SPEC_H_M_ABL * ea)
+        + beta_free_s_hi * (SPEC_H_M_FREE * ef);
     let p_up_lo = (vec4(1.0) - exp(-2.0 * tau_up_lo)) * (sca_up_lo / max(tau_up_lo, vec4(1e-6)));
     let p_up_hi = (vec4(1.0) - exp(-2.0 * tau_up_hi)) * (sca_up_hi / max(tau_up_hi, vec4(1e-6)));
 
-    let tau_dn_lo = SPEC_BETA_R_LO * (SPEC_H_R * (1.0 - er)) + beta_m_lo * (SPEC_H_M * (1.0 - em));
-    let tau_dn_hi = SPEC_BETA_R_HI * (SPEC_H_R * (1.0 - er)) + beta_m_hi * (SPEC_H_M * (1.0 - em));
-    let sca_dn_lo = SPEC_BETA_R_LO * (SPEC_H_R * (1.0 - er)) + beta_ms_lo * (SPEC_H_M * (1.0 - em));
-    let sca_dn_hi = SPEC_BETA_R_HI * (SPEC_H_R * (1.0 - er)) + beta_ms_hi * (SPEC_H_M * (1.0 - em));
+    let tau_dn_lo = SPEC_BETA_R_LO * (SPEC_H_R * (1.0 - er)) + beta_abl_lo * (SPEC_H_M_ABL * (1.0 - ea))
+        + beta_free_lo * (SPEC_H_M_FREE * (1.0 - ef));
+    let tau_dn_hi = SPEC_BETA_R_HI * (SPEC_H_R * (1.0 - er)) + beta_abl_hi * (SPEC_H_M_ABL * (1.0 - ea))
+        + beta_free_hi * (SPEC_H_M_FREE * (1.0 - ef));
+    let sca_dn_lo = SPEC_BETA_R_LO * (SPEC_H_R * (1.0 - er)) + beta_abl_s_lo * (SPEC_H_M_ABL * (1.0 - ea))
+        + beta_free_s_lo * (SPEC_H_M_FREE * (1.0 - ef));
+    let sca_dn_hi = SPEC_BETA_R_HI * (SPEC_H_R * (1.0 - er)) + beta_abl_s_hi * (SPEC_H_M_ABL * (1.0 - ea))
+        + beta_free_s_hi * (SPEC_H_M_FREE * (1.0 - ef));
     let p_dn_lo = (vec4(1.0) - exp(-2.0 * tau_dn_lo)) * (sca_dn_lo / max(tau_dn_lo, vec4(1e-6)));
     let p_dn_hi = (vec4(1.0) - exp(-2.0 * tau_dn_hi)) * (sca_dn_hi / max(tau_dn_hi, vec4(1e-6)));
 
-    let f_lo = clamp(0.5 * (p_up_lo + p_dn_lo + exp(-2.0 * tau_dn_lo) * 0.10), vec4(0.0), vec4(0.85));
-    let f_hi = clamp(0.5 * (p_up_hi + p_dn_hi + exp(-2.0 * tau_dn_hi) * 0.10), vec4(0.0), vec4(0.85));
+    // Spatially varying 8-wavelength ground-bounce feedback (0.48 scale preserves temperate calibration
+    // while giving realistic snow-glare horizon lift and warm ochre desert bounce).
+    let f_lo = clamp(0.5 * (p_up_lo + p_dn_lo + exp(-2.0 * tau_dn_lo) * (gnd_spec.lo * 0.48)), vec4(0.0), vec4(0.85));
+    let f_hi = clamp(0.5 * (p_up_hi + p_dn_hi + exp(-2.0 * tau_dn_hi) * (gnd_spec.hi * 0.48)), vec4(0.0), vec4(0.85));
 
     // When the sun dips near/below the horizon, upper stratospheric air above Earth's shadow
     // still scatters down into lower twilight layers (producing natural blue-hour & afterglow).
@@ -126,7 +208,8 @@ fn spec_hillaire_ms(r: f32, mu_s: f32, t_sun: Spec8,
     if mu_s < 0.08 {
         let r_sh = SPEC_R_EARTH / max(sqrt(max(1.0 - mu_s * mu_s, 1e-4)), 1e-4);
         let h_lit = max(h + 10.0, r_sh - SPEC_R_EARTH + 3.0);
-        let t_up = spec_solar_transmittance(SPEC_R_EARTH + min(h_lit, 65.0), max(mu_s, -0.04), beta_m_lo, beta_m_hi);
+        let t_up = spec_solar_transmittance(SPEC_R_EARTH + min(h_lit, 65.0), max(mu_s, -0.04),
+            beta_abl_lo, beta_abl_hi, beta_free_lo, beta_free_hi);
         let att = exp(-max(h_lit - h, 0.0) * (1.0 / 14.0)) * 0.55;
         t_eff_lo = max(t_eff_lo, t_up.lo * att);
         t_eff_hi = max(t_eff_hi, t_up.hi * att);
@@ -140,7 +223,8 @@ fn spec_hillaire_ms(r: f32, mu_s: f32, t_sun: Spec8,
 }
 
 // Live 8-wavelength Spectral Hillaire spherical-shell atmospheric integrator:
-// real-time dynamic aerosols (humidity/rain), curved-ray sunset refraction, Chappuis ozone,
+// two-layer tropospheric Mie (ABL inversion cap + free-troposphere background),
+// spatially varying ground-bounce albedo, curved-ray sunset refraction, Chappuis ozone,
 // and exact CIE 1931 -> Rec.2020 spectral projection (zero LUT quantization).
 fn spectral_hillaire_eval(view_y: f32, light_y: f32, cosine: f32, steps: u32) -> SpectralAtmoSample {
     // Match Photon's horizon stretch so golden-hour gradients rise gracefully above the horizon.
@@ -151,13 +235,21 @@ fn spectral_hillaire_eval(view_y: f32, light_y: f32, cosine: f32, steps: u32) ->
     // Curved-ray atmospheric refraction near the horizon (~0.52 deg lift at sunset).
     let ly_eff = min(1.0, light_y + 0.009 * exp(-max(light_y + 0.03, 0.0) * 16.0));
 
-    // Weather-reactive live Mie aerosols: crisp alpine sky in dry weather, richer haze in humid/wet air.
+    // Weather-reactive two-layer Mie aerosols:
+    //  - ABL cap (0.72 km) reacts strongly to humidity/rain, concentrating golden-hour horizon bands
+    //  - Free-troposphere mode (3.40 km) preserves clean alpine upper-sky clarity
     let hum = clamp(0.42 + 0.28 * sin(2.0 * weather_cycle() + 0.7) + 0.38 * frame.wetness, 0.0, 1.0);
-    let mie_mult = mix(0.78, 1.55, hum) * (1.0 + 0.35 * frame.rain);
-    let beta_m_lo = SPEC_BETA_M_LO * mie_mult;
-    let beta_m_hi = SPEC_BETA_M_HI * mie_mult;
-    let beta_ms_lo = beta_m_lo * SPEC_MIE_ALBEDO;
-    let beta_ms_hi = beta_m_hi * SPEC_MIE_ALBEDO;
+    let abl_mult = mix(0.68, 1.78, hum) * (1.0 + 0.42 * frame.rain) * 1.18;
+    let free_mult = mix(0.09, 0.135, hum) * (1.0 + 0.15 * frame.rain);
+    let beta_abl_lo = SPEC_BETA_M_ABL_LO * abl_mult;
+    let beta_abl_hi = SPEC_BETA_M_ABL_HI * abl_mult;
+    let beta_abl_s_lo = beta_abl_lo * SPEC_MIE_ABL_ALBEDO;
+    let beta_abl_s_hi = beta_abl_hi * SPEC_MIE_ABL_ALBEDO;
+    let beta_free_lo = SPEC_BETA_M_FREE_LO * free_mult;
+    let beta_free_hi = SPEC_BETA_M_FREE_HI * free_mult;
+    let beta_free_s_lo = beta_free_lo * SPEC_MIE_FREE_ALBEDO;
+    let beta_free_s_hi = beta_free_hi * SPEC_MIE_FREE_ALBEDO;
+    let gnd_spec = rgb_to_spec8_albedo(regional_ground_albedo_prev());
 
     let r0 = SPEC_R_EARTH + 0.1;
     let dist = spec_ray_sphere_exit(r0, mu, SPEC_R_TOP);
@@ -192,22 +284,27 @@ fn spectral_hillaire_eval(view_y: f32, light_y: f32, cosine: f32, steps: u32) ->
         let mu_s_loc = (px * (sin_s * cos_az) + py * ly_eff) / rp;
 
         let d = spec_densities(rp - SPEC_R_EARTH);
-        let ext_lo = SPEC_BETA_R_LO * d.x + beta_m_lo * d.y + SPEC_BETA_O_LO * d.z;
-        let ext_hi = SPEC_BETA_R_HI * d.x + beta_m_hi * d.y + SPEC_BETA_O_HI * d.z;
+        let ext_lo = SPEC_BETA_R_LO * d.x + beta_abl_lo * d.y + beta_free_lo * d.z + SPEC_BETA_O_LO * d.w;
+        let ext_hi = SPEC_BETA_R_HI * d.x + beta_abl_hi * d.y + beta_free_hi * d.z + SPEC_BETA_O_HI * d.w;
         let step_t_lo = exp(-ext_lo * dt);
         let step_t_hi = exp(-ext_hi * dt);
         let integ_lo = (vec4(1.0) - step_t_lo) / max(ext_lo, vec4(1e-7));
         let integ_hi = (vec4(1.0) - step_t_hi) / max(ext_hi, vec4(1e-7));
 
-        let t_sun = spec_solar_transmittance(rp, mu_s_loc, beta_m_lo, beta_m_hi);
-        let psi = spec_hillaire_ms(rp, mu_s_loc, t_sun, beta_m_lo, beta_m_hi, beta_ms_lo, beta_ms_hi);
+        let t_sun = spec_solar_transmittance(rp, mu_s_loc,
+            beta_abl_lo, beta_abl_hi, beta_free_lo, beta_free_hi);
+        let psi = spec_hillaire_ms(rp, mu_s_loc, t_sun,
+            beta_abl_lo, beta_abl_hi, beta_abl_s_lo, beta_abl_s_hi,
+            beta_free_lo, beta_free_hi, beta_free_s_lo, beta_free_s_hi, gnd_spec);
 
         let w_lo = t_view_lo * integ_lo;
         let w_hi = t_view_hi * integ_hi;
-        l_ray_lo += w_lo * (SPEC_BETA_R_LO * d.x * (t_sun.lo * ray_phase + psi.lo) + beta_ms_lo * d.y * psi.lo);
-        l_ray_hi += w_hi * (SPEC_BETA_R_HI * d.x * (t_sun.hi * ray_phase + psi.hi) + beta_ms_hi * d.y * psi.hi);
-        l_mie_lo += w_lo * (beta_ms_lo * d.y * t_sun.lo);
-        l_mie_hi += w_hi * (beta_ms_hi * d.y * t_sun.hi);
+        let mie_s_lo = beta_abl_s_lo * d.y + beta_free_s_lo * d.z;
+        let mie_s_hi = beta_abl_s_hi * d.y + beta_free_s_hi * d.z;
+        l_ray_lo += w_lo * (SPEC_BETA_R_LO * d.x * (t_sun.lo * ray_phase + psi.lo) + mie_s_lo * psi.lo);
+        l_ray_hi += w_hi * (SPEC_BETA_R_HI * d.x * (t_sun.hi * ray_phase + psi.hi) + mie_s_hi * psi.hi);
+        l_mie_lo += w_lo * (mie_s_lo * t_sun.lo);
+        l_mie_hi += w_hi * (mie_s_hi * t_sun.hi);
 
         t_view_lo *= step_t_lo;
         t_view_hi *= step_t_hi;
@@ -217,10 +314,6 @@ fn spectral_hillaire_eval(view_y: f32, light_y: f32, cosine: f32, steps: u32) ->
         spec8_to_rec2020(Spec8(l_ray_lo, l_ray_hi)),
         spec8_to_rec2020(Spec8(l_mie_lo, l_mie_hi)),
     );
-}
-
-fn fog_vapour_density(celsius: f32) -> f32 {
-    return 216.7 * 6.1094 * exp(17.625 * celsius / (243.04 + celsius)) / (273.15 + celsius);
 }
 
 fn decode_scattering_half(bits: u32) -> f32 {
@@ -306,15 +399,8 @@ fn coordinates_for_scattering(cosine: f32, view_y: f32, light_y: f32) -> vec3<f3
 fn mie_phase(cosine: f32, g: f32) -> f32 {
     let hum = clamp(0.42 + 0.28 * sin(2.0 * weather_cycle() + 0.7) + 0.38 * frame.wetness, 0.0, 1.0);
     let g_eff = clamp(mix(g + 0.03, g - 0.06, hum * 0.7 + frame.rain * 0.3), 0.55, 0.93);
-    let gg = g_eff * g_eff;
-    let d_hg = max(1.0 + gg - 2.0 * g_eff * cosine, 0.0001);
-    let hg = (1.0 - gg) / (2.0 * TAU * d_hg * sqrt(d_hg));
-    let g_d = 0.62;
-    let gd2 = g_d * g_d;
-    let a_d = mix(8.0, 18.0, hum);
-    let d_dr = max(1.0 + gd2 - 2.0 * g_d * cosine, 0.0001);
-    let draine = ((1.0 - gd2) / (2.0 * TAU * d_dr * sqrt(d_dr)))
-        * (1.0 + a_d * cosine * cosine) / (1.0 + a_d * (1.0 + 2.0 * gd2) * (1.0 / 3.0));
+    let hg = photon_phase(cosine, g_eff);
+    let draine = draine_phase(cosine, 0.62, mix(8.0, 18.0, hum));
     return mix(hg, draine, 0.28 + 0.14 * hum);
 }
 
@@ -533,50 +619,30 @@ fn forest_fog() -> vec4<f32> {
     return vec4(smooth_ext, smooth_h, smooth_tint, 1.0);
 }
 
+fn regional_cloud_weather() -> vec2<f32> {
+    let cycle = weather_cycle();
+    let night_cool = smoothstep(-0.22, 0.28, -frame.sun_direction.y);
+    let afternoon_heat = smoothstep(0.08, 0.28, frame.day_time)
+        * (1.0 - smoothstep(0.38, 0.58, frame.day_time));
+    let prev_climate = textureLoad(sky_lighting_previous, CLIMATE_CELL, 0);
+    let arid_now = 1.0 - smoothstep(0.05, 0.40, frame.downfall);
+    let humid_now = smoothstep(0.65, 0.95, frame.downfall) * smoothstep(0.45, 0.85, frame.temperature);
+    let spread_bias = select(3.2 * arid_now - 2.4 * humid_now, prev_climate.x, prev_climate.y > 0.5);
+    let surface_c = 21.0 + 8.0 * cos(3.0 * cycle) - 4.0 * night_cool + 2.0 * afternoon_heat;
+    let dewpoint_spread = max(1.0, 14.0 + 9.5 * sin(2.0 * cycle + 0.7) + spread_bias) * (1.0 - frame.wetness);
+    let lift_km = 0.120;
+    let dry_lift = min(lift_km, dewpoint_spread / (9.8 - 2.0));
+    let air_c = surface_c - 9.8 * dry_lift - 6.0 * (lift_km - dry_lift);
+    let dew_c = min(air_c, surface_c - dewpoint_spread - 2.0 * dry_lift);
+    let rh = exp(17.625 * (dew_c / (243.04 + dew_c) - air_c / (243.04 + air_c)));
+    return vec2(clamp(air_c / 32.0, 0.0, 1.0), rh);
+}
+
 fn compute(input: ComputeInput) {
     if !input.in_bounds {
         return;
     }
     let cell = vec2<i32>(input.cell.xy);
-    if all(cell == EXPOSURE_CELL) {
-        // True screen-metered eye adaptation (auto-exposure) using a center-weighted
-        // 5x5 log-average luminance of the un-adapted previous frame (taa_history_previous,
-        // written before auto_exp is applied, so there is zero feedback pumping).
-        // Asymmetric human pupil kinetics: fast constriction in bright light (tau = 0.55s),
-        // slower dark adaptation entering caves/night (tau = 1.90s). Works in all dimensions.
-        let hist_size = vec2<i32>(textureDimensions(taa_history_previous));
-        let hist_f = vec2<f32>(hist_size);
-        var log_sum = 0.0;
-        var w_sum = 0.0;
-        if hist_size.x > 4 && hist_size.y > 4 {
-            for (var iy = 0; iy < 5; iy += 1) {
-                let ny = (f32(iy) - 2.0) * 0.5;
-                let v = 0.5 + ny * 0.68;
-                for (var ix = 0; ix < 5; ix += 1) {
-                    let nx = (f32(ix) - 2.0) * 0.5;
-                    let u = 0.5 + nx * 0.68;
-                    let px = clamp(vec2<i32>(vec2(u, v) * hist_f), vec2(0), hist_size - 1);
-                    let rgb = max(textureLoad(taa_history_previous, px, 0).rgb, vec3(0.0));
-                    let luma = dot(rgb, frame.luminance);
-                    let w = exp(-(nx * nx + ny * ny) * 2.0);
-                    log_sum += clamp(log2(max(luma, 0.002)), -8.5, 4.5) * w;
-                    w_sum += w;
-                }
-            }
-        }
-        let avg_luma = select(0.42, exp2(log_sum / max(w_sum, 1e-4)), w_sum > 0.0);
-        let target_exp = clamp(pow(0.42 / max(avg_luma, 0.005), 0.22), 0.85, 1.38);
-        let prev_exp = textureLoad(sky_lighting_previous, EXPOSURE_CELL, 0).x;
-        let valid_exp = frame.delta_time > 0.0 && frame.delta_time < 0.25 && prev_exp > 0.2;
-        var adapted = target_exp;
-        if valid_exp {
-            let tau = select(1.90, 0.55, target_exp < prev_exp);
-            let rate = 1.0 - exp(-frame.delta_time / tau);
-            adapted = mix(prev_exp, target_exp, rate);
-        }
-        textureStore(sky_lighting, cell, vec4(adapted, avg_luma, 0.0, 1.0));
-        return;
-    }
     if frame.dimension != 0 {
         textureStore(sky_lighting, cell, vec4(0.0));
         return;
@@ -597,25 +663,73 @@ fn compute(input: ComputeInput) {
             textureStore(sky_lighting, cell, vec4(sun, 1.0));
         } else if all(cell == FOREST_FOG_CELL) {
             textureStore(sky_lighting, cell, forest_fog());
+        } else if all(cell == GROUND_ALBEDO_CELL) {
+            textureStore(sky_lighting, cell, ground_albedo_cell());
+        } else if all(cell == CLIMATE_CELL) {
+            // Slowly time-filtered regional biome moisture bias (tau = 24s, rate-limited)
+            // so deserts/savannas stay realistically clearer and jungles/swamps stay moister
+            // without ever popping clouds when crossing biome borders.
+            let prev = textureLoad(sky_lighting_previous, CLIMATE_CELL, 0);
+            let valid_prev = frame.delta_time > 0.0 && frame.delta_time < 0.50 && prev.y > 0.5;
+            let arid = 1.0 - smoothstep(0.05, 0.40, frame.downfall);
+            let humid_biome = smoothstep(0.65, 0.95, frame.downfall) * smoothstep(0.45, 0.85, frame.temperature);
+            let target_bias = 3.2 * arid - 2.4 * humid_biome;
+            var smooth_bias = target_bias;
+            if valid_prev {
+                let alpha = 1.0 - exp(-frame.delta_time / 24.0);
+                let raw = mix(prev.x, target_bias, alpha);
+                let max_step = 0.20 * frame.delta_time;
+                smooth_bias = prev.x + clamp(raw - prev.x, -max_step, max_step);
+            }
+            textureStore(sky_lighting, cell, vec4(smooth_bias, 1.0, 0.0, 0.0));
         } else if all(cell == CLOUD_WEATHER_CELL) {
-            // Idealized regional parcel. Temperatures are Celsius and one block is one metre.
-            // Swing surface_c (13..29 C) and dewpoint_spread (4.5..23.5 C) across the 8-day
-            // cycle so clear/scattered blue-sky days (~50%), partly cloudy days (~25%), and
-            // moody overcast days (~25%) alternate naturally instead of staying overcast.
-            let cycle = weather_cycle();
-            let surface_c = 21.0 + 8.0 * cos(3.0 * cycle) - 4.0 * photon_daylight().midnight;
-            let dewpoint_spread = (14.0 + 9.5 * sin(2.0 * cycle + 0.7)) * (1.0 - frame.wetness);
-            // Lift from sea level (63) to the low cloud base (183). Before saturation,
-            // temperature falls about 9.8 K/km and dew point about 2 K/km.
-            let lift_km = 0.120;
-            let dry_lift = min(lift_km, dewpoint_spread / (9.8 - 2.0));
-            let air_c = surface_c - 9.8 * dry_lift - 6.0 * (lift_km - dry_lift);
-            let dew_c = min(air_c, surface_c - dewpoint_spread - 2.0 * dry_lift);
-            // Ratio of saturation vapour pressures over liquid water (Magnus formula).
-            let rh = exp(17.625 * (dew_c / (243.04 + dew_c) - air_c / (243.04 + air_c)));
+            let cw = regional_cloud_weather();
             // Keep CLOUD_WEATHER_CELL.zw zeroed so it doesn't stack a 40-block morning
             // fog wall on top of our per-forest-type valley mist and aerial perspective.
-            textureStore(sky_lighting, cell, vec4(clamp(air_c / 32.0, 0.0, 1.0), rh, 0.0, 16.0));
+            textureStore(sky_lighting, cell, vec4(cw.x, cw.y, 0.0, 16.0));
+        } else if all(cell == FOG_PARAMS_A_CELL) || all(cell == FOG_PARAMS_B_CELL) || all(cell == FOG_PARAMS_C_CELL) {
+            // Precompute frame-uniform air-fog & border-fog parameters once per frame
+            // (hoisted out of 2.07M full-res composite.wgsl + fog_scattering.wgsl fragments).
+            let cw = regional_cloud_weather();
+            let temp = clamp(cw.x, 0.0, 1.0);
+            let humidity = clamp(cw.y, 0.0, 1.0);
+            let day = photon_daylight();
+            let cool_air = 1.0 - smoothstep(0.15, 0.55, temp);
+            let dry_air = smoothstep(0.75, 1.0, temp) * (1.0 - smoothstep(0.15, 0.45, humidity));
+            let rayleigh_tint = mix(
+                mix(vec3(0.076, 0.415, 1.0), vec3(0.076, 0.70, 1.0), cool_air),
+                vec3(0.39, 0.61, 1.0),
+                dry_air,
+            );
+            let base_rayleigh = mix(mix(0.00038, 0.00050, cool_air), 0.00026, dry_air);
+            let rayleigh = rayleigh_tint * mix(base_rayleigh * (1.0 + 0.40 * humidity * temp), 0.00050, frame.rain);
+            let blue_hour = clamp((exp(-190.0 * (frame.sun_direction.y + 0.07283) * (frame.sun_direction.y + 0.07283)) - 0.05) / 0.95, 0.0, 1.0);
+            var mie = 0.0022 * day.sunrise + 0.00010 * day.noon + 0.0024 * day.sunset
+                + 0.0032 * day.midnight + 0.0014 * blue_hour;
+            let hum_norm = clamp(humidity / 0.8, 0.0, 1.0);
+            let noon_clear = 1.0 - 0.65 * day.noon * (1.0 - frame.rain);
+            let cloud_mist = 0.00024 * smoothstep(0.55, 0.92, cloud_cover) * (0.35 + 0.65 * hum_norm);
+            mie = mix(mie + 0.00048 * hum_norm * hum_norm * noon_clear + cloud_mist, select(0.018, 0.012, frame.precipitation == 2u), frame.rain);
+            if all(cell == FOG_PARAMS_A_CELL) {
+                // Scale by 1024.0 so tiny 1e-5..1e-2 coefficients stay in full 11-bit f16 normal range.
+                textureStore(sky_lighting, cell, vec4(rayleigh * 1024.0, mie * 1024.0));
+            } else if all(cell == FOG_PARAMS_B_CELL) {
+                let mie_scattering = mie * mix(0.90, 0.58, frame.rain);
+                let desert_dust = dry_air * smoothstep(0.48, 0.95, weather_wind()) * (1.0 - frame.rain) * 0.0022;
+                let dawn_mist = (day.sunrise + 0.55 * blue_hour) * (1.0 - day.noon) * (1.0 - 0.65 * frame.rain)
+                    * smoothstep(0.18, 0.65, humidity) * 0.0052;
+                let evening_glow = 0.28 * clamp((exp(-300.0 * (frame.sun_direction.y + 0.02) * (frame.sun_direction.y + 0.02)) - 0.05) / 0.95, 0.0, 1.0);
+                textureStore(sky_lighting, cell, vec4(mie_scattering * 1024.0, desert_dust * 1024.0, dawn_mist * 1024.0, evening_glow));
+            } else {
+                let sun_twilight = clamp((exp(-75.0 * (frame.sun_direction.y + 0.0496) * (frame.sun_direction.y + 0.0496)) - 0.1) * (1.0 / 0.9), 0.0, 1.0);
+                let y_start = frame.camera_position.y - 63.0;
+                let p0_rayleigh = exp(-max(y_start - 30.0, 0.0) * (1.0 / 43.3));
+                let p0_mie = exp(-max(y_start - 7.0, 0.0) * (1.0 / 12.0));
+                let prev_forest = textureLoad(sky_lighting_previous, FOREST_FOG_CELL, 0);
+                let fh = select(16.0, max(prev_forest.y, 10.0), prev_forest.w > 0.5);
+                let p0_forest = exp(-max(y_start - 8.0, 0.0) / fh);
+                textureStore(sky_lighting, cell, vec4(sun_twilight, p0_rayleigh, p0_mie, p0_forest));
+            }
         }
         return;
     }

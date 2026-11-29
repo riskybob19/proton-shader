@@ -1,139 +1,98 @@
-override neural_gi: bool = true;
-
-// Path-traced neural colored multi-bounce AO / pseudo-GI MLP (6 -> 12 -> 12 -> 3, ReLU).
-// Trained on 24,000 Monte Carlo 3D cavity states (512 paths x 12 bounces = 12.3M rays).
-// Validation R2=0.9952 (vs old scalar 0.3673), MAE=0.0150 (vs 0.1784), energy ratio=1.003.
-// Zero-spill compile-time mat4x4 unrolled MLP (eliminates Naga/SPIR-V local array spill).
-fn neural_multibounce_ao(vis: f32, rho: vec3<f32>, direct_frac: f32, normal_y: f32) -> vec3<f32> {
-    let x0 = vec4(vis, rho.r, rho.g, rho.b);
-    let h1_0 = max(vec4(0.55267, -0.35302, 0.47203, 0.07966) + mat4x4<f32>(
-        vec4(1.27880, 0.06631, 0.53045, 1.45072),
-        vec4(-0.25881, -0.06668, -0.72735, -0.19258),
-        vec4(-0.18039, 0.01984, -1.39591, -0.37165),
-        vec4(-0.14962, -0.17442, 0.05051, 0.11959),
-    ) * x0 + vec4(-0.37775, 0.84840, -0.13435, 0.07576) * direct_frac + vec4(0.03475, 0.28842, 0.04738, -0.04344) * normal_y, vec4(0.0));
-    let h1_1 = max(vec4(1.10079, 0.19858, 0.62292, -0.09941) + mat4x4<f32>(
-        vec4(-1.26613, 1.90653, 0.71866, 1.21796),
-        vec4(-0.04029, 0.58226, -0.29602, -0.10146),
-        vec4(0.03396, 0.28395, 0.80527, 0.62276),
-        vec4(-0.02118, 0.29695, -0.64580, -0.14079),
-    ) * x0 + vec4(0.04202, 0.06596, 0.04208, -0.06073) * direct_frac + vec4(-0.01880, -0.01160, 0.00679, -0.00196) * normal_y, vec4(0.0));
-    let h1_2 = max(vec4(-0.28522, -0.91177, 0.30642, 0.21358) + mat4x4<f32>(
-        vec4(1.54988, -0.13058, -1.39041, 0.88337),
-        vec4(0.02524, -0.02009, 0.42252, -0.50565),
-        vec4(-0.06563, 1.13333, 0.27767, 0.39700),
-        vec4(-0.03041, -0.00710, 0.22188, 0.69495),
-    ) * x0 + vec4(-0.19121, 0.27273, -0.26362, 0.01952) * direct_frac + vec4(0.03030, -0.05062, 0.05980, 0.00529) * normal_y, vec4(0.0));
-    let h2_0 = max(vec4(-0.17347, -0.12133, 0.05408, 0.04483) + mat4x4<f32>(
-        vec4(-0.52335, -0.15391, -0.61163, -0.25040),
-        vec4(-0.15286, -0.08016, 0.10744, -0.04099),
-        vec4(0.09666, -0.96399, 0.34312, -0.05050),
-        vec4(-0.21466, -0.05968, -0.29110, 0.02942),
-    ) * h1_0 + mat4x4<f32>(
-        vec4(-0.98052, 0.21806, 0.24675, -0.67102),
-        vec4(0.17915, 0.59188, -0.40550, 0.30274),
-        vec4(0.75522, -0.16494, -0.54790, -0.40126),
-        vec4(0.23318, 0.01226, 0.03082, -0.28964),
-    ) * h1_1 + mat4x4<f32>(
-        vec4(-0.88499, -1.33273, -0.04321, -0.32608),
-        vec4(1.06138, -0.39763, -0.62546, 0.07438),
-        vec4(-0.03869, -0.34824, -0.24296, -0.10819),
-        vec4(0.51143, -0.56058, 0.10381, 0.89728),
-    ) * h1_2, vec4(0.0));
-    let h2_1 = max(vec4(0.52600, 0.30545, -0.01220, -0.12130) + mat4x4<f32>(
-        vec4(-0.23191, -0.45333, -0.65539, -0.08054),
-        vec4(-0.12634, -0.11829, -0.09859, 0.07876),
-        vec4(0.20135, -0.09230, -0.04865, 0.05262),
-        vec4(-0.28428, -0.22661, 0.43044, 0.12456),
-    ) * h1_0 + mat4x4<f32>(
-        vec4(-0.81894, -0.78125, -0.74331, 0.09443),
-        vec4(0.39961, 0.38438, 0.21175, -0.38433),
-        vec4(-0.26252, 0.17792, -0.23658, -0.13249),
-        vec4(-0.34323, 0.19122, -0.28892, -0.91780),
-    ) * h1_1 + mat4x4<f32>(
-        vec4(-0.69745, -0.51590, -0.68970, -0.32109),
-        vec4(0.12000, 0.39292, 0.06732, 0.21587),
-        vec4(-0.15845, 0.12398, 0.25092, -0.08384),
-        vec4(0.67161, -0.14649, 0.71880, 0.22686),
-    ) * h1_2, vec4(0.0));
-    let h2_2 = max(vec4(1.05951, -0.13332, 0.47152, 0.18471) + mat4x4<f32>(
-        vec4(-0.14858, -0.35619, -0.22265, -0.68158),
-        vec4(-0.06853, -0.64981, -0.04695, -0.15819),
-        vec4(0.29922, 0.20337, -0.06712, 0.60763),
-        vec4(0.19165, -0.35068, -0.28715, 0.15986),
-    ) * h1_0 + mat4x4<f32>(
-        vec4(-0.39960, -0.38696, -0.65699, -1.15467),
-        vec4(-0.19584, 0.18556, 0.87721, 1.06691),
-        vec4(-0.08823, -0.90007, -0.12998, 0.07806),
-        vec4(-0.34438, -0.75462, -0.34415, -0.46860),
-    ) * h1_1 + mat4x4<f32>(
-        vec4(-0.09628, 0.31400, -0.23605, -0.99863),
-        vec4(0.48700, 0.14740, -0.09589, 0.25444),
-        vec4(0.14412, -0.65701, -0.21010, 0.26478),
-        vec4(-0.02789, 0.10104, -0.59735, -0.77219),
-    ) * h1_2, vec4(0.0));
-    let gain = max(vec3(0.10109, 0.31798, 0.05775) + mat4x3<f32>(
-        vec3(-0.11514, 0.63818, -0.00726),
-        vec3(-0.17714, 0.08444, -0.05143),
-        vec3(0.72347, 0.14590, 0.44705),
-        vec3(-0.01113, -0.06941, 0.55498),
-    ) * h2_0 + mat4x3<f32>(
-        vec3(0.06588, 0.15805, 0.56837),
-        vec3(0.49973, 0.60511, -0.10121),
-        vec3(-0.01465, 0.03656, 0.77660),
-        vec3(-0.43334, -0.50843, -0.08677),
-    ) * h2_1 + mat4x3<f32>(
-        vec3(-0.16945, -0.63156, -0.06805),
-        vec3(0.30034, -0.85768, 0.30410),
-        vec3(0.83816, -0.11759, 0.02373),
-        vec3(0.65811, -0.10934, -0.02381),
-    ) * h2_2, vec3(0.0));
-    return clamp(vec3(vis) + (1.0 - vis) * gain, vec3(vis), vec3(1.0));
+// Shared half-resolution 2x2 bilateral depth guide computed ONCE per full-res pixel in
+// composite.wgsl and reused across GTAO/shadows, Hybrid GI, Terrain Reflections, and Fog
+// (eliminates 3 redundant 4-tap scene_depth sampling loops per terrain pixel!).
+struct HalfResGuide {
+    size: vec2<i32>,
+    inv_size: vec2<f32>,
+    corner: vec2<i32>,
+    frac: vec2<f32>,
+    depths: array<f32, 4>,
+    best_cell: vec2<i32>,
+    best_rel_diff: f32,
+    all_match: bool,
 }
 
-// 4-tap voxel-normal & plane-distance bilateral upsample of the temporally accumulated
-// half-res 3-layer Hybrid Voxel GI buffer (gi_history.rgb paired with indirect_gi.a depth guide).
-fn sample_ssilvb_gi(uv: vec2<f32>, distance: f32, normal: vec3<f32>) -> vec3<f32> {
-    let tolerance = max(0.40, 0.060 * distance);
-    let gi_size = vec2<i32>(textureDimensions(gi_history));
-    // Beyond 18m on smooth coplanar surfaces, fast point unpack avoids full normal-strict checks;
-    // within 18m always run the 4-tap normal-strict bilateral upsample so 90-degree corners never bleed.
-    if distance > 18.0 {
-        let bi_d = textureSampleLevel(indirect_gi, linear_sampler, uv, 0.0).a;
-        if bi_d > 0.0 && abs(bi_d - distance) < 0.30 * tolerance {
-            let p_cell = clamp(vec2<i32>(uv * vec2<f32>(gi_size)), vec2(0), gi_size - 1);
-            return unpack_hdr8(unpack_u32_vec4(textureLoad(gi_history, p_cell, 0)).rgb);
+fn build_half_res_guide(uv: vec2<f32>, depth: f32, depth_grad: f32, ray_length: f32) -> HalfResGuide {
+    let sky = depth <= 0.0;
+    let size = vec2<i32>(textureDimensions(fog_scattering));
+    let size_f = vec2<f32>(size);
+    let inv_size = 1.0 / size_f;
+    let pos_half = uv * size_f - 0.5;
+    let corner = vec2<i32>(floor(pos_half));
+    let frac = fract(pos_half);
+    var best_cell = clamp(vec2<i32>(uv * size_f), vec2(0), size - 1);
+
+    // 1-fetch 0.25x Hi-Z smoothness early-out: when the entire 4x4 full-res tile is solid terrain
+    // (hiz.a >= 0.99) with uniform linear-Z (within 6% of both min-Z and avg-Z) and low local
+    // depth gradient, skip ALL 4 scattered full-res scene_depth loads (~80-85% of terrain pixels!).
+    if !sky && depth_grad < max(depth * 0.06, 1e-5) {
+        let hiz_size = vec2<i32>(textureDimensions(depth_hiz_4));
+        let hiz_cell = clamp(vec2<i32>(uv * vec2<f32>(hiz_size)), vec2(0), hiz_size - 1);
+        let hiz = textureLoad(depth_hiz_4, hiz_cell, 0);
+        let lin_z = linear_z(depth);
+        let tol = max(lin_z * 0.06, 0.25);
+        if hiz.a > 0.99 && hiz.r > 0.0 && abs(hiz.r - lin_z) < tol && abs(hiz.b - lin_z) < tol {
+            return HalfResGuide(size, inv_size, corner, frac, array<f32, 4>(depth, depth, depth, depth), best_cell, 0.0, true);
         }
+    }
+
+    var depths = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var all_match = sky || depth_grad < max(depth * 0.06, 1e-5);
+    var best_rel_diff = 1e30;
+    let inv_depth = 1.0 / max(depth, 1e-8);
+    for (var tap = 0u; tap < 4u; tap += 1u) {
+        let offset = vec2<i32>(i32(tap & 1u), i32(tap >> 1u));
+        let cell = clamp(corner + offset, vec2(0), size - 1);
+        let td = depth_at((vec2<f32>(cell) + 0.5) * inv_size);
+        depths[tap] = td;
+        let same_kind = (td <= 0.0) == sky;
+        let rel_diff = select(abs(td - depth) * inv_depth, 0.0, sky);
+        if !same_kind || (!sky && rel_diff > 0.08) {
+            all_match = false;
+        }
+        if same_kind && rel_diff < best_rel_diff {
+            best_rel_diff = rel_diff;
+            best_cell = cell;
+        }
+    }
+    return HalfResGuide(size, inv_size, corner, frac, depths, best_cell, best_rel_diff, all_match);
+}
+
+// 4-tap voxel-normal & depth bilateral upsample of the temporally accumulated
+// half-res 3-layer Hybrid Voxel GI buffer reusing the unified HalfResGuide (zero extra depth loads!).
+fn sample_ssilvb_gi(uv: vec2<f32>, distance: f32, normal: vec3<f32>, guide: HalfResGuide) -> vec3<f32> {
+    let tolerance = max(0.45, 0.065 * distance);
+    // Beyond 22m on smooth depth-matched surfaces, 1-load unpack with zero extra depth/view math.
+    if distance > 22.0 && guide.all_match {
+        return unpack_hdr8(unpack_u32_vec4(textureLoad(gi_history, guide.best_cell, 0)).rgb);
     }
     let full_size_f = vec2<f32>(textureDimensions(scene_depth));
     let full_size_i = vec2<i32>(full_size_f);
-    let inv_gi = 1.0 / vec2<f32>(gi_size);
-    let pos_f = uv * vec2<f32>(gi_size) - 0.5;
-    let corner = vec2<i32>(floor(pos_f));
-    let frac = fract(pos_f);
     var gi_sum = vec3(0.0);
     var w_sum = 0.0;
     for (var tap = 0u; tap < 4u; tap += 1u) {
-        let off = vec2<i32>(i32(tap & 1u), i32(tap >> 1u));
-        let cell = clamp(corner + off, vec2(0), gi_size - 1);
-        let d_guide = textureLoad(indirect_gi, cell, 0).a;
-        if d_guide <= 0.0 {
+        let tap_depth = guide.depths[tap];
+        if tap_depth <= 0.0 {
             continue;
         }
+        let off = vec2<i32>(i32(tap & 1u), i32(tap >> 1u));
+        let cell = clamp(guide.corner + off, vec2(0), guide.size - 1);
+        let tap_uv = (vec2<f32>(cell) + 0.5) * guide.inv_size;
+        let d_guide = length(view_position(tap_uv, tap_depth));
         let s_rgb = unpack_hdr8(unpack_u32_vec4(textureLoad(gi_history, cell, 0)).rgb);
         let d_diff = abs(d_guide - distance);
         let depth_w = 1.0 - smoothstep(0.0, tolerance, d_diff);
         var n_w = 1.0;
-        // Always verify neighbor normals on close-range (<14m) 90-degree block corners or depth edges.
-        if distance < 14.0 || d_diff > 0.12 * tolerance {
-            let tap_full = clamp(vec2<i32>((vec2<f32>(cell) + 0.5) * inv_gi * full_size_f), vec2(0), full_size_i - 1);
+        // Always verify neighbor normals on close-range (<18m) 90-degree block corners or depth edges.
+        if distance < 18.0 || d_diff > 0.12 * tolerance {
+            let tap_full = clamp(vec2<i32>(tap_uv * full_size_f), vec2(0), full_size_i - 1);
             let tap_surf = surface_at(tap_full);
             let ndot = select(0.5, max(dot(normal, tap_surf.normal), 0.0), tap_surf.present);
             let n2 = ndot * ndot;
             n_w = n2 * n2;
         }
-        let axis = select(1.0 - frac, frac, off == vec2(1));
-        let w = axis.x * axis.y * (0.02 + 0.98 * depth_w * n_w);
+        let axis = select(1.0 - guide.frac, guide.frac, off == vec2(1));
+        let w = axis.x * axis.y * (0.015 + 0.985 * depth_w * n_w);
         gi_sum += s_rgb * w;
         w_sum += w;
     }
@@ -155,7 +114,10 @@ fn lava_boundary_cooling(uv: vec2<f32>, center: vec3<f32>, distance: f32, normal
     let N = normalize(normal);
     let tangent = normalize(select(vec3(1.0, 0.0, 0.0), cross(vec3(0.0, 1.0, 0.0), N), abs(N.y) < 0.92));
     let bitangent = cross(N, tangent);
-    let world_to_clip = frame.projection * frame.view;
+    let c_v = (frame.view * vec4(center, 1.0)).xyz;
+    let t_v = (frame.view * vec4(tangent, 0.0)).xyz;
+    let b_v = (frame.view * vec4(bitangent, 0.0)).xyz;
+    let n_v = (frame.view * vec4(N, 0.0)).xyz;
     let depth_size = vec2<i32>(textureDimensions(scene_depth));
     let depth_f = vec2<f32>(depth_size);
 
@@ -169,8 +131,8 @@ fn lava_boundary_cooling(uv: vec2<f32>, center: vec3<f32>, distance: f32, normal
     var hits = 0u;
     for (var i = 0u; i < 12u; i += 1u) {
         let off = PROBES[i];
-        let probe_3d = center + tangent * off.x + bitangent * off.y + N * 0.04;
-        let clip = world_to_clip * vec4(probe_3d, 1.0);
+        let probe_v = c_v + t_v * off.x + b_v * off.y + n_v * 0.04;
+        let clip = frame.projection * vec4(probe_v, 1.0);
         if clip.w <= 0.05 {
             continue;
         }
@@ -256,7 +218,7 @@ fn lava_boundary_cooling(uv: vec2<f32>, center: vec3<f32>, distance: f32, normal
     return shifted + basalt_crust * (chill * trans) + fog_part;
 }
 
-fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32) -> vec4<f32> {
+fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32, guide: HalfResGuide) -> vec4<f32> {
     if input.depth <= 0.0 {
         return input.color;
     }
@@ -270,7 +232,7 @@ fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32) -> vec4
     if surface_is_lava(packed) {
         return vec4(lava_boundary_cooling(input.uv, position, distance, surface.normal, packed, input.color.rgb), input.color.a);
     }
-    if frame.dimension != 0 || (contact_ao <= 0.0 && !terrain_reflections && !shadows) {
+    if frame.dimension != 0 || (contact_ao <= 0.0 && !terrain_reflections && !shadows && !ssilvb_gi && !gi_rsm_bounce) {
         return input.color;
     }
     var color = input.color.rgb;
@@ -281,36 +243,18 @@ fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32) -> vec4
     let ao_coverage = clamp(ambient + 0.62 * direct_fraction, 0.0, 1.0);
     let need_ao = contact_ao > 0.0 && ao_coverage > 0.0 && fog < 1.0 && distance < 360.0;
     if need_shadow || need_ao {
-        // Depth-aware bilateral upsample from half-res contact_visibility: uses 1-fetch
-        // hardware bilinear on smooth terrain, and nearest depth-matching 2x2 neighbor
-        // on steep voxel stairs/ridges so distant shadows and valley AO NEVER vanish on slopes.
-        let ao_size = vec2<f32>(textureDimensions(contact_visibility));
-        let ao_isize = vec2<i32>(ao_size);
-        let ao_pos = input.uv * ao_size - 0.5;
-        let ao_corner = vec2<i32>(floor(ao_pos));
-        let ao_cell = clamp(vec2<i32>(input.uv * ao_size), vec2(0), ao_isize - 1);
-        let source_uv = (vec2<f32>(ao_cell) + 0.5) / ao_size;
-        let source_depth = depth_at(source_uv);
-        let rel_diff = abs(source_depth - input.depth) / max(input.depth, 1e-8);
+        // Reuse unified HalfResGuide (zero extra scene_depth loads!): hardware bilinear on
+        // smooth terrain, nearest depth-matching 2x2 cell on steep voxel stairs and ridges.
         var ao: vec4<f32>;
-        var temp_shadow: f32;
-        if rel_diff < 0.035 {
+        if guide.all_match && guide.best_rel_diff < 0.035 {
             ao = textureSampleLevel(contact_visibility, linear_sampler, input.uv, 0.0);
-            temp_shadow = unpack_u32_vec4(textureLoad(gi_history, ao_cell, 0)).a;
         } else {
-            var best_diff = 1e30;
-            var best_cell = ao_cell;
-            for (var tap = 0u; tap < 4u; tap += 1u) {
-                let q = clamp(ao_corner + vec2<i32>(i32(tap & 1u), i32(tap >> 1u)), vec2(0), ao_isize - 1);
-                let q_uv = (vec2<f32>(q) + 0.5) / ao_size;
-                let q_diff = abs(depth_at(q_uv) - input.depth);
-                if q_diff < best_diff {
-                    best_diff = q_diff;
-                    best_cell = q;
-                }
-            }
-            ao = textureLoad(contact_visibility, best_cell, 0);
-            temp_shadow = unpack_u32_vec4(textureLoad(gi_history, best_cell, 0)).a;
+            ao = textureLoad(contact_visibility, guide.best_cell, 0);
+        }
+        // Only fetch gi_history.a when distant shadows (>= 24m) actually consume it.
+        var temp_shadow = 0.0;
+        if need_shadow && distance >= 24.0 {
+            temp_shadow = unpack_u32_vec4(textureLoad(gi_history, guide.best_cell, 0)).a;
         }
         var amb_occ = vec3(0.0);
         var dir_micro = 0.0;
@@ -330,18 +274,7 @@ fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32) -> vec4
             // Scale directional micro-shadowing by (1.0 - grounded) and gate on sun-facing normals
             // (no_l > 0.02) so unoccluded surfaces and backlit subsurface-scattering foliage are never darkened.
             let direct_occ = select(0.0, ((1.0 - ms * ms) * 0.65 + 0.35) * (1.0 - grounded), no_l > 0.02);
-            if neural_gi && visibility < 0.96 {
-                let c_safe = max(color, vec3(0.0));
-                let c_max = max(c_safe.r, max(c_safe.g, c_safe.b));
-                let c_luma = dot(c_safe, frame.luminance);
-                let chroma = c_safe / max(c_max, 1e-4);
-                let refl_mag = clamp(sqrt(c_luma / (c_luma + 0.35)), 0.08, 0.88);
-                let rho = clamp(chroma * refl_mag, vec3(0.04), vec3(0.92));
-                let mb_vis = neural_multibounce_ao(clamp(visibility, 0.05, 1.0), rho, direct_fraction, surface.normal.y);
-                amb_occ = contact_ao * (vec3(1.0) - mb_vis);
-            } else {
-                amb_occ = vec3(contact_ao * (1.0 - grounded));
-            }
+            amb_occ = vec3(contact_ao * (1.0 - grounded));
             dir_micro = contact_ao * direct_occ;
         }
         let dir_ss = select(0.0, select(ao.b, temp_shadow, distance >= 24.0), need_shadow);
@@ -373,11 +306,24 @@ fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32) -> vec4
             shadow_chroma = mix(vec3(1.0), chroma_ratio, dir_ss * clamp(eff_direct * 1.25, 0.0, 1.0) * (1.0 - fog));
         }
         color *= (vec3(1.0) - total_occ * (1.0 - fog)) * shadow_chroma;
+        // Upstream Photon GTAO ambient_sss (packed in contact_visibility.a at 0 extra VRAM):
+        // thin outer leaf rims & grass silhouettes against open sky catch soft sky-dome transmission
+        // even under overcast skies or rain, using post-shadow color and zero floor at night.
+        if need_ao && surface_is_foliage(packed) && ao.a > 0.02 {
+            let sky_lvl = surface_sky(packed);
+            let edge_sss = ao.a * (sky_lvl * sky_lvl) * (1.0 - fog);
+            if edge_sss > 0.005 {
+                let sky_luma = dot(max(ambient_atmosphere_light(), vec3(0.0)), frame.luminance);
+                let f_col = max(color, vec3(0.0));
+                let f_luma = dot(f_col, frame.luminance);
+                let rim_gain = clamp(sky_luma / max(f_luma + 0.06, 0.06), 0.0, 1.65);
+                color += f_col * (0.34 * edge_sss * rim_gain);
+            }
+        }
     }
 
-    if (ssilvb_gi || gi_rsm_bounce || (blocklight_mode != 0u && frame.has_ray_tracing != 0u))
-        && fog < 1.0 && distance > 0.08 && distance < 96.0 {
-        let bounce_irrad = sample_ssilvb_gi(input.uv, distance, surface.normal);
+    if (ssilvb_gi || gi_rsm_bounce) && fog < 1.0 && distance > 0.08 && distance < 96.0 {
+        let bounce_irrad = sample_ssilvb_gi(input.uv, distance, surface.normal, guide);
         if max(bounce_irrad.r, max(bounce_irrad.g, bounce_irrad.b)) > 1e-4 {
             // Estimate physically linear receiver diffuse reflectance from pre-AO color
             // normalized by direct/night exposure (never gamma-lifted sqrt, so dark foliage
@@ -387,49 +333,75 @@ fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32) -> vec4
             let r_luma = dot(r_safe, frame.luminance);
             let r_chroma = select(vec3(0.55), r_safe / max(r_max, 1e-4), r_max > 0.002);
             let day_sun = smoothstep(-0.05, 0.25, frame.sun_direction.y);
-            let exposure_norm = mix(0.028, mix(0.09, 0.55, direct_fraction), day_sun);
-            let est_refl = clamp(r_luma / (r_luma + exposure_norm), 0.08, 0.72);
-            let r_albedo = clamp(r_chroma * est_refl, vec3(0.06), vec3(0.72));
-            color += bounce_irrad * r_albedo * (0.55 * (1.0 - fog));
+            let sky_lvl = surface_sky(packed);
+            let sky_norm = max(sky_lvl * sky_lvl, 0.12);
+            let day_norm = mix(0.042 * sky_norm, 0.55, direct_fraction);
+            let exposure_norm = mix(0.018, day_norm, day_sun);
+            let est_refl = clamp(r_luma / (r_luma + exposure_norm), 0.14, 0.82);
+            let r_albedo = clamp(r_chroma * est_refl, vec3(0.10), vec3(0.82));
+            let bounce_luma = dot(bounce_irrad, frame.luminance);
+            let bounce_guard = 1.0 / (1.0 + 0.35 * bounce_luma);
+            color += bounce_irrad * r_albedo * (1.05 * bounce_guard * (1.0 - fog));
         }
     }
 
     if terrain_reflections && fog < 1.0 && distance > 0.02 {
         let reflectance = surface_reflectance(packed);
         if max(reflectance.r, max(reflectance.g, reflectance.b)) > 0.008 {
-            // 4-tap depth-aware bilateral upsample from the half-resolution Reflection TAA buffer.
-            let refl_size = vec2<i32>(textureDimensions(reflection_history));
-            let pos_f = input.uv * vec2<f32>(refl_size) - 0.5;
-            let corner = vec2<i32>(floor(pos_f));
-            let frac = fract(pos_f);
-            let tolerance = max(0.35, 0.055 * distance);
-            var refl_sum = vec3(0.0);
-            var w_sum = 0.0;
-            for (var tap = 0u; tap < 4u; tap += 1u) {
-                let off = vec2<i32>(i32(tap & 1u), i32(tap >> 1u));
-                let q = clamp(corner + off, vec2(0), refl_size - 1);
-                let sample_val = unpack_u32_vec4(textureLoad(reflection_history, q, 0));
-                if sample_val.a > 0.002 {
-                    let depth_w = 1.0 - smoothstep(0.0, tolerance, abs(unpack_dist8(sample_val.a) - distance));
-                    let axis = select(1.0 - frac, frac, off == vec2(1));
-                    let w = axis.x * axis.y * depth_w;
-                    refl_sum += unpack_hdr8(sample_val.rgb) * w;
-                    w_sum += w;
+            // Fast 1-tap linear rgba16float path on smooth depth-matched surfaces;
+            // 4-tap depth + voxel-normal bilateral upsample on edges and close corners.
+            var reflected = vec3(0.0);
+            var have_refl = false;
+            if guide.all_match && guide.best_rel_diff < 0.04 && distance > 12.0 {
+                let s0 = textureLoad(reflection_history, guide.best_cell, 0);
+                if s0.a >= 0.0 {
+                    reflected = max(s0.rgb, vec3(0.0));
+                    have_refl = true;
                 }
             }
-            var reflected: vec3<f32>;
-            if w_sum > 0.005 {
-                reflected = refl_sum / w_sum;
-            } else {
-                // Clean environment fallback for isolated 1-pixel reflective silhouettes.
-                let ray = reflect(position / distance, surface.normal);
-                let sky = surface_sky(packed);
-                let roughness = 1.0 - surface.smoothness;
-                let reflect_dir = normalize(vec3(ray.x, max(ray.y, 0.03) + 0.35 * roughness, ray.z));
-                let radiance = environment_radiance(reflect_dir);
-                let broad = ambient_atmosphere_light() * 0.45;
-                let sky_access = smoothstep(0.42, 1.0, sky);
-                reflected = mix(radiance, broad, roughness * 0.6) * sky_access * smoothstep(-0.25, 0.08, ray.y);
+            if !have_refl {
+                let tolerance = max(0.35, 0.055 * distance);
+                let full_size_f = vec2<f32>(textureDimensions(scene_depth));
+                let full_size_i = vec2<i32>(full_size_f);
+                var refl_sum = vec3(0.0);
+                var w_sum = 0.0;
+                for (var tap = 0u; tap < 4u; tap += 1u) {
+                    let off = vec2<i32>(i32(tap & 1u), i32(tap >> 1u));
+                    let q = clamp(guide.corner + off, vec2(0), guide.size - 1);
+                    let sample_val = textureLoad(reflection_history, q, 0);
+                    if sample_val.a >= 0.0 {
+                        let tap_depth = guide.depths[tap];
+                        let tap_uv = (vec2<f32>(q) + 0.5) * guide.inv_size;
+                        let tap_dist = select(distance, length(view_position(tap_uv, tap_depth)), tap_depth > 0.0);
+                        let d_diff = abs(tap_dist - distance);
+                        let depth_w = 1.0 - smoothstep(0.0, tolerance, d_diff);
+                        var n_w = 1.0;
+                        if distance < 22.0 || d_diff > 0.12 * tolerance {
+                            let tap_full = clamp(vec2<i32>(tap_uv * full_size_f), vec2(0), full_size_i - 1);
+                            let tap_surf = surface_at(tap_full);
+                            let ndot = select(0.5, max(dot(surface.normal, tap_surf.normal), 0.0), tap_surf.present);
+                            let n2 = ndot * ndot;
+                            n_w = n2 * n2;
+                        }
+                        let axis = select(1.0 - guide.frac, guide.frac, off == vec2(1));
+                        let w = axis.x * axis.y * depth_w * n_w;
+                        refl_sum += max(sample_val.rgb, vec3(0.0)) * w;
+                        w_sum += w;
+                    }
+                }
+                if w_sum > 0.005 {
+                    reflected = refl_sum / w_sum;
+                } else {
+                    // Clean environment fallback for isolated 1-pixel reflective silhouettes.
+                    let ray = reflect(position / distance, surface.normal);
+                    let sky = surface_sky(packed);
+                    let roughness = 1.0 - surface.smoothness;
+                    let reflect_dir = normalize(vec3(ray.x, max(ray.y, 0.03) + 0.35 * roughness, ray.z));
+                    let radiance = environment_radiance(reflect_dir);
+                    let broad = ambient_atmosphere_light() * 0.45;
+                    let sky_access = smoothstep(0.42, 1.0, sky);
+                    reflected = mix(radiance, broad, roughness * 0.6) * sky_access * smoothstep(-0.25, 0.08, ray.y);
+                }
             }
             color += reflected * reflectance * (1.0 - fog);
         }

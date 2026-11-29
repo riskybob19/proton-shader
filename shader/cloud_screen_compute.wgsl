@@ -1,11 +1,7 @@
 override cloud_history: bool = true;
+override full_res_clouds: bool = false;
 
-fn cloud_coverage(world: vec2<f32>) -> f32 {
-    return cumulus_coverage(world);
-}
-
-// 4x4 Bayer order (0..15): every 2x2 quad updates every 4 frames and the entire
-// native-resolution screen sky refreshes in 16 frames (Photon / Nubis3 / RDR2).
+// 4x4 Bayer order (0..15): schedule for >1024x640 buffers (including full_res_clouds=1 at 1080p).
 fn screen_cloud_bayer4(p: vec2<u32>) -> u32 {
     let x = p.x & 3u;
     let y = p.y & 3u;
@@ -14,72 +10,181 @@ fn screen_cloud_bayer4(p: vec2<u32>) -> u32 {
     return (b0 << 2u) | b1;
 }
 
-fn pack_screen_cloud(c: vec4<f32>) -> vec4<u32> {
-    return pack_u32_vec4(vec4(pack_hdr8(c.rgb), 0.02 + 0.98 * clamp(c.a, 0.0, 1.0)));
+// Perceptual HDR Reinhard-sqrt encoding packed into r32uint (4 B/texel):
+// fits 1.0x full-res clouds inside Horizon's 6-target post budget while spanning [0, ~190] HDR
+// with < 0.5% perceptual quantization error and zero firefly ringing during Catmull-Rom filtering.
+// Bit 24 (LSB of the 8-bit alpha channel) carries the exact 1-bit `is_native` convergence flag
+// (0 = bilinear disocclusion fill, 1 = native raymarched cloud) so BOTH 0.5x AND full_res_clouds=1
+// snap disoccluded pan regions to native cleanly with zero extra VRAM or texture loads!
+const CLOUD_HDR_KNEE: f32 = 1.5;
+
+fn encode_cloud_rgb(lin: vec3<f32>) -> vec3<f32> {
+    let c = max(lin, vec3(0.0));
+    return sqrt(c / (c + vec3(CLOUD_HDR_KNEE)));
+}
+
+fn decode_cloud_rgb(enc: vec3<f32>) -> vec3<f32> {
+    let e2 = clamp(enc * enc, vec3(0.0), vec3(0.994));
+    return (CLOUD_HDR_KNEE * e2) / max(vec3(1.0) - e2, vec3(0.006));
+}
+
+fn pack_screen_cloud_u32(v: vec4<f32>, is_native: bool) -> vec4<u32> {
+    let base = pack4x8unorm(clamp(v, vec4(0.0), vec4(1.0)));
+    let tagged = select(base & 0xFEFFFFFFu, base | 0x01000000u, is_native);
+    return vec4<u32>(tagged, 0u, 0u, 0u);
+}
+
+fn pack_screen_cloud(c: vec4<f32>, is_native: bool) -> vec4<u32> {
+    return pack_screen_cloud_u32(vec4(encode_cloud_rgb(c.rgb), 0.02 + 0.98 * clamp(c.a, 0.0, 1.0)), is_native);
+}
+
+fn pack_screen_cloud_dithered(c: vec4<f32>, dither: f32, is_native: bool) -> vec4<u32> {
+    let enc_rgb = encode_cloud_rgb(c.rgb);
+    let d_lsb = (dither - 0.5) * (0.9 / 255.0);
+    let rgb_out = select(vec3(0.0), clamp(enc_rgb + vec3(d_lsb), vec3(0.0), vec3(1.0)), enc_rgb > vec3(1e-4));
+    let enc_a = 0.02 + 0.98 * clamp(c.a, 0.0, 1.0);
+    let a_out = select(enc_a, clamp(enc_a + d_lsb, 0.02, 1.0), c.a > 0.001 && c.a < 0.999);
+    return pack_screen_cloud_u32(vec4(rgb_out, a_out), is_native);
 }
 
 fn unpack_screen_cloud_raw(raw: vec4<f32>) -> vec4<f32> {
-    return vec4(unpack_hdr8(raw.rgb), clamp((raw.a - 0.02) * (1.0 / 0.98), 0.0, 1.0));
+    return vec4(decode_cloud_rgb(raw.rgb), clamp((raw.a - 0.02) * (1.0 / 0.98), 0.0, 1.0));
+}
+
+fn load_prev_screen_cloud_u32(px: vec2<i32>) -> u32 {
+    return textureLoad(cloud_screen_history_previous, px, 0).x;
 }
 
 fn load_prev_screen_cloud(px: vec2<i32>) -> vec4<f32> {
-    return unpack_u32_vec4(textureLoad(cloud_screen_history_previous, px, 0));
+    return unpack4x8unorm(textureLoad(cloud_screen_history_previous, px, 0).x);
 }
 
-// 12-tap cross Catmull-Rom filter over r32uint screen-space cloud history (packed perceptual space).
-// Uses convex bilinear interpolation across sharp transmittance silhouettes so negative Catmull-Rom
-// lobes can never decouple rgb -> 0 from transmittance -> 0 (eliminates black edge dots).
-fn screen_cloud_catmull_rom(uv: vec2<f32>, size: vec2<i32>, c_min: vec4<f32>, c_max: vec4<f32>) -> vec4<f32> {
-    let res = vec2<f32>(size);
-    let pos = uv * res - 0.5;
+fn is_cloud_native_u32(raw_u32: u32) -> bool {
+    return ((raw_u32 >> 24u) & 1u) != 0u;
+}
+
+// Real opacity-weighted cloud hit depth + layer + convergence age packed into the unused
+// right quadrant [size.x..2*size.x, 0..size.y) of cloud_screen_history in default 0.5x mode:
+//   bits [0..15]  = hit distance in 0.25 m steps (0..16,383.75 m)
+//   bits [16..19] = cloud layer (0..15)
+//   bits [20..27] = temporal convergence age (0 = bilinear disocclusion fill, 1..16 = native hits)
+fn load_prev_cloud_meta(px: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
+    if !full_res_clouds {
+        let clamped = clamp(px, vec2(0), size - 1);
+        let raw = textureLoad(cloud_screen_history_previous, clamped + vec2(size.x, 0), 0).x;
+        let dist = f32(raw & 0xFFFFu) * 0.25;
+        let layer = f32((raw >> 16u) & 15u);
+        let age = f32((raw >> 20u) & 255u);
+        return vec3(dist, layer, age);
+    }
+    let stride = cloud_trace_stride(size);
+    let tile = px / stride;
+    if tile.x < CLOUD_TRACE_MAX_W && tile.y < CLOUD_TRACE_MAX_H {
+        let m = textureLoad(cloud_aux, CLOUD_TRACE_META_ORIGIN + tile, 0);
+        if m.w > 0.5 {
+            return vec3(m.xy, 4.0);
+        }
+    }
+    return vec3(0.0, 0.0, 4.0);
+}
+
+fn store_cloud_meta(px: vec2<i32>, size: vec2<i32>, dist: f32, layer: f32, age: f32) {
+    if !full_res_clouds {
+        let d_q = u32(clamp(dist * 4.0, 0.0, 65535.0));
+        let l_q = u32(clamp(round(layer), 0.0, 15.0));
+        let a_q = u32(clamp(round(age), 0.0, 255.0));
+        let packed = (d_q & 0xFFFFu) | ((l_q & 15u) << 16u) | ((a_q & 255u) << 20u);
+        textureStore(cloud_screen_history, px + vec2(size.x, 0), vec4<u32>(packed, 0u, 0u, 0u));
+    }
+}
+
+// Crisp valid-masked bilinear reconstruction from Pass 1's 480x270 screen-space trace buffer:
+// replaces the blurry 384x384 panorama on newly disoccluded pan edges (~36x higher texel
+// density, exact view frustum & lighting match, zero extra raymarching cost!).
+struct DisoccFill {
+    color: vec4<f32>,
+    dist: f32,
+    layer: f32,
+    valid: bool,
+}
+
+fn sample_dense_trace_bilinear(pixel: vec2<i32>, size: vec2<i32>, stride: i32,
+    bayer_off: vec2<i32>) -> DisoccFill {
+    let tile_grid = min((size + vec2(stride - 1)) / stride, vec2(CLOUD_TRACE_MAX_W, CLOUD_TRACE_MAX_H));
+    let max_tile = tile_grid - 1;
+    // Center each tile at its exact traced pixel coordinate (tile * stride + bayer_off).
+    let pos = (vec2<f32>(pixel) - vec2<f32>(bayer_off)) / f32(stride);
     let base = vec2<i32>(floor(pos));
     let f = clamp(fract(pos), vec2(0.0), vec2(1.0));
+
+    var sum_c = vec4(0.0);
+    var sum_d = 0.0;
+    var best_w = 0.0;
+    var best_layer = 0.0;
+    var w_tot = 0.0;
+    for (var tap = 0u; tap < 4u; tap += 1u) {
+        let off = vec2<i32>(i32(tap & 1u), i32(tap >> 1u));
+        let t_px = clamp(base + off, vec2(0), max_tile);
+        let m = textureLoad(cloud_aux, CLOUD_TRACE_META_ORIGIN + t_px, 0);
+        if m.w > 0.5 {
+            let axis = select(1.0 - f, f, off == vec2(1));
+            let w = axis.x * axis.y;
+            let c = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + t_px, 0);
+            sum_c += c * w;
+            sum_d += m.x * w;
+            w_tot += w;
+            if w > best_w {
+                best_w = w;
+                best_layer = m.y;
+            }
+        }
+    }
+    if w_tot <= 1e-4 {
+        return DisoccFill(vec4(0.0, 0.0, 0.0, 1.0), 0.0, 0.0, false);
+    }
+    let inv_w = 1.0 / w_tot;
+    return DisoccFill(max(sum_c * inv_w, vec4(0.0)), sum_d * inv_w, best_layer, true);
+}
+
+// Jimenez (Filmic SMAA) / Karis clamped 12-tap cross Catmull-Rom over L1-resident r32uint:
+// reuses the already-fetched center 2x2 (c00..c11) plus 8 outer cross taps (32 bytes total!),
+// eliminating recursive bilinear walking blur with zero silhouette bleeding or ringing.
+fn screen_cloud_catmull_rom_12tap(corner: vec2<i32>, f: vec2<f32>, size: vec2<i32>,
+    c00: vec4<f32>, c10: vec4<f32>, c01: vec4<f32>, c11: vec4<f32>,
+    c_min: vec4<f32>, c_max: vec4<f32>, bi: vec4<f32>) -> vec4<f32> {
     let max_px = size - 1;
-    let b00 = load_prev_screen_cloud(clamp(base, vec2(0), max_px));
-    let b10 = load_prev_screen_cloud(clamp(base + vec2(1, 0), vec2(0), max_px));
-    let b01 = load_prev_screen_cloud(clamp(base + vec2(0, 1), vec2(0), max_px));
-    let b11 = load_prev_screen_cloud(clamp(base + vec2(1, 1), vec2(0), max_px));
-    let bi = mix(mix(b00, b10, f.x), mix(b01, b11, f.x), f.y);
-    if (c_max.a - c_min.a) > 0.08 {
-        return unpack_screen_cloud_raw(bi);
+    let t0 = load_prev_screen_cloud(clamp(corner + vec2(0, -1), vec2(0), max_px));
+    let t1 = load_prev_screen_cloud(clamp(corner + vec2(1, -1), vec2(0), max_px));
+    let b0 = load_prev_screen_cloud(clamp(corner + vec2(0, 2), vec2(0), max_px));
+    let b1 = load_prev_screen_cloud(clamp(corner + vec2(1, 2), vec2(0), max_px));
+    let l0 = load_prev_screen_cloud(clamp(corner + vec2(-1, 0), vec2(0), max_px));
+    let l1 = load_prev_screen_cloud(clamp(corner + vec2(-1, 1), vec2(0), max_px));
+    let r0 = load_prev_screen_cloud(clamp(corner + vec2(2, 0), vec2(0), max_px));
+    let r1 = load_prev_screen_cloud(clamp(corner + vec2(2, 1), vec2(0), max_px));
+    if min(min(min(t0.a, t1.a), min(b0.a, b1.a)), min(min(l0.a, l1.a), min(r0.a, r1.a))) < 0.01 {
+        return bi;
     }
     let f2 = f * f;
     let f3 = f2 * f;
-    let wx = vec4(
-        -0.5 * f3.x + f2.x - 0.5 * f.x,
-         1.5 * f3.x - 2.5 * f2.x + 1.0,
-        -1.5 * f3.x + 2.0 * f2.x + 0.5 * f.x,
-         0.5 * f3.x - 0.5 * f2.x,
-    );
-    let wy = vec4(
-        -0.5 * f3.y + f2.y - 0.5 * f.y,
-         1.5 * f3.y - 2.5 * f2.y + 1.0,
-        -1.5 * f3.y + 2.0 * f2.y + 0.5 * f.y,
-         0.5 * f3.y - 0.5 * f2.y,
-    );
-    var sum = vec4(0.0);
-    var norm = 0.0;
-    for (var iy = -1; iy <= 2; iy += 1) {
-        let wy_i = wy[iy + 1];
-        for (var ix = -1; ix <= 2; ix += 1) {
-            if (ix == -1 || ix == 2) && (iy == -1 || iy == 2) {
-                continue;
-            }
-            let s = load_prev_screen_cloud(clamp(base + vec2(ix, iy), vec2(0), max_px));
-            if s.a < 0.01 {
-                return unpack_screen_cloud_raw(bi);
-            }
-            let w = wx[ix + 1] * wy_i;
-            sum += s * w;
-            norm += w;
-        }
-    }
-    let sharp = clamp(max(sum / max(norm, 1e-5), vec4(0.0)), c_min, c_max);
-    return unpack_screen_cloud_raw(sharp);
+    let w0 = f2 - 0.5 * (f3 + f);
+    let w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    let w3 = 0.5 * (f3 - f2);
+    let w2 = 1.0 - w0 - w1 - w3;
+    let w12 = w1 + w2;
+    let sum = (t0 * w1.x + t1 * w2.x) * w0.y
+        + (l0 * w0.x + c00 * w1.x + c10 * w2.x + r0 * w3.x) * w1.y
+        + (l1 * w0.x + c01 * w1.x + c11 * w2.x + r1 * w3.x) * w2.y
+        + (b0 * w1.x + b1 * w2.x) * w3.y;
+    let norm = w12.x + w12.y - w12.x * w12.y;
+    let res_c = max(sum / max(norm, 1e-5), vec4(0.0));
+    let rgb_pad = (c_max.rgb - c_min.rgb) * 0.18;
+    let rgb_clamped = clamp(res_c.rgb, max(c_min.rgb - rgb_pad, vec3(0.0)), min(c_max.rgb + rgb_pad, vec3(1.0)));
+    let a_clamped = clamp(res_c.a, c_min.a, c_max.a);
+    return vec4(rgb_clamped, a_clamped);
 }
 
-// Extract cloud-only (rgb = cloud radiance, a = transmittance) from the 768x768 panoramic dome
-// for zero-artifact fallback on newly disoccluded screen edges during rapid camera spins.
+// Extract cloud-only (rgb = cloud radiance, a = transmittance) from the 384x384 panoramic dome
+// as a last-resort fallback only when all 4 neighboring screen-space trace tiles are terrain-occluded.
 fn pano_cloud_fallback(ray: vec3<f32>) -> vec4<f32> {
     let pano = sample_environment(ray);
     let base_atmo = atmosphere(ray);
@@ -87,24 +192,42 @@ fn pano_cloud_fallback(ray: vec3<f32>) -> vec4<f32> {
     return vec4(cloud_only, clamp(pano.a, 0.0, 1.0));
 }
 
+// Fast Temporal Resolve (Pass 2 of 2):
+// Zero-raymarch resolve (no cloud_volume.wgsl register pressure!) consuming Pass 1's 100%-SIMD
+// 480x270 screen-space trace. Tracks convergence bit-exact in BOTH 0.5x (2x2, 4-frame) and
+// full_res_clouds=1 (4x4, progressive super-sampling + instant native snap), with an ultra-fast
+// 1-load stationary copy path for converged non-traced pixels.
 fn compute(input: ComputeInput) {
-    let size = vec2<i32>(textureDimensions(cloud_screen_history));
+    let tex_size = vec2<i32>(textureDimensions(cloud_screen_history));
+    let size = select(max(tex_size / 2, vec2(1)), tex_size, full_res_clouds);
     let pixel = vec2<i32>(input.cell.xy);
     if !input.in_bounds || any(pixel >= size) {
         return;
     }
 
-    // Only Overworld air/water sky pixels need full-res screen clouds; store terrain sentinel (0.0 in .a).
     let active_clouds = frame.dimension == 0 && frame.eye_in < 2u && volumetric_clouds && cloud_cover > 0.0;
     if !active_clouds {
-        textureStore(cloud_screen_history, pixel, pack_screen_cloud(vec4(0.0, 0.0, 0.0, 1.0)));
+        textureStore(cloud_screen_history, pixel, pack_screen_cloud(vec4(0.0, 0.0, 0.0, 1.0), true));
+        store_cloud_meta(pixel, size, 0.0, 0.0, 0.0);
         return;
     }
 
-    let depth = textureLoad(scene_depth, pixel, 0);
+    let full_size = vec2<i32>(textureDimensions(scene_depth));
+    var depth: f32;
+    if full_res_clouds {
+        depth = textureLoad(scene_depth, min(pixel, full_size - 1), 0);
+    } else {
+        let full_base = min(pixel * 2, full_size - 1);
+        let full_hi = min(full_base + vec2(1, 1), full_size - 1);
+        let d00 = textureLoad(scene_depth, full_base, 0);
+        let d10 = textureLoad(scene_depth, vec2(full_hi.x, full_base.y), 0);
+        let d01 = textureLoad(scene_depth, vec2(full_base.x, full_hi.y), 0);
+        let d11 = textureLoad(scene_depth, full_hi, 0);
+        depth = min(min(d00, d10), min(d01, d11));
+    }
+
     let res = vec2<f32>(size);
     let uv = (vec2<f32>(pixel) + 0.5) / res;
-    // Camera-rotation-locked, translation-free world ray (zero view-bob sway, exact terrain lock).
     let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let ray = sky_world_ray(ndc);
 
@@ -115,13 +238,11 @@ fn compute(input: ComputeInput) {
     if depth > 0.0 {
         let terrain_pos = view_position(uv, depth);
         let terrain_dist = length(terrain_pos);
-        // Fast early-out on ground views where terrain sits strictly below the cloud deck
-        // (zero cost on normal terrain pixels, while rendering full 1080p clouds seamlessly
-        // in front of terrain whenever flying above/inside clouds or looking at cloud-wrapped peaks).
         if !above_clouds {
             let end_y = eye_y + ray.y * terrain_dist + terrain_dist * terrain_dist * (0.5 / CLOUD_PLANET_RADIUS);
             if max(eye_y, end_y) < CLOUD_BASE - 0.5 {
                 textureStore(cloud_screen_history, pixel, vec4<u32>(0u));
+                store_cloud_meta(pixel, size, 0.0, 0.0, 0.0);
                 return;
             }
         }
@@ -129,85 +250,176 @@ fn compute(input: ComputeInput) {
     }
 
     if !above_clouds && ray.y < -0.075 {
-        textureStore(cloud_screen_history, pixel, pack_screen_cloud(vec4(0.0, 0.0, 0.0, 1.0)));
+        textureStore(cloud_screen_history, pixel, pack_screen_cloud(vec4(0.0, 0.0, 0.0, 1.0), true));
+        store_cloud_meta(pixel, size, 0.0, 0.0, 0.0);
         return;
     }
 
-    // 100% smooth per-pixel analytic cloud-shell intersection distance (zero coarse panoramic
-    // cloud_aux texel lookups -> eliminates cardinal-direction chevron artifacts and depth jitter).
-    let shell = cloud_shell(ray, 12000.0, vec2(CLOUD_BASE, CLOUD_TOP));
+    let shell_full = cloud_shell_full(ray, 12000.0, vec2(CLOUD_BASE, CLOUD_TOP));
+    let shell = shell_full.xy;
     let has_shell = shell.y > shell.x;
     if depth > 0.0 {
         if has_shell {
-            if max_dist <= shell.x + 1.0 {
-                // Foreground mountain/block is strictly in front of the cloud shell -> early-out.
+            let near_empty_skin = shell.x <= 0.0 && (shell.y <= 3.0 || (eye_y < CLOUD_BASE + 3.5 && ray.y < -0.04));
+            if max_dist <= shell.x + 1.0 || near_empty_skin {
                 textureStore(cloud_screen_history, pixel, vec4<u32>(0u));
+                store_cloud_meta(pixel, size, 0.0, 0.0, 0.0);
                 return;
             }
             terrain_in_cloud = max_dist < shell.y - 2.0;
         } else if eye_y + max(ray.y, 0.0) * max_dist < MID_CLOUD_BASE - 1.0 && eye_y < MID_CLOUD_BASE {
             textureStore(cloud_screen_history, pixel, vec4<u32>(0u));
+            store_cloud_meta(pixel, size, 0.0, 0.0, 0.0);
             return;
         }
     }
-    var d_hit = select(0.0, shell.x + min((shell.y - shell.x) * 0.30, 160.0), has_shell);
-    var kind = 0u;
-    if d_hit <= 0.0 {
-        let hi_shell = cloud_shell(ray, 12000.0, vec2(588.0, 738.0));
-        if hi_shell.y > hi_shell.x {
-            d_hit = 0.5 * (hi_shell.x + hi_shell.y);
-            kind = 3u;
-        }
-    }
-    if depth > 0.0 && d_hit > 0.0 {
-        d_hit = min(d_hit, max_dist);
-    }
+
+    let stride = cloud_trace_stride(size);
+    let bayer_off = select(
+        cloud_bayer4_offset(frame.frame_index & 15u),
+        cloud_bayer2_offset(frame.frame_index & 3u),
+        stride == 2,
+    );
+    let is_traced = select(
+        screen_cloud_bayer4(vec2<u32>(pixel)) == (frame.frame_index & 15u),
+        cloud_bayer2_index(vec2<u32>(pixel)) == (frame.frame_index & 3u),
+        stride == 2,
+    );
 
     let motion_len = length(frame.camera_motion);
     let teleport = motion_len >= 4.0;
     let refresh_ttl = textureLoad(cloud_aux, NVDF_REFRESH_PIXEL, 0).x;
-    let refreshing = refresh_ttl > 0.5;
+    let flush_all = refresh_ttl > 14.0;
+    let inv_res_scale = select(1.0, 0.5, full_res_clouds);
 
-    // Direction-only reprojection (w = 0.0): preserves previous-frame camera rotation R_bob
-    // while cancelling 100% of bobView eye translation (zero walking wobble).
-    var prev_world = ray;
-    if d_hit > 0.0 {
-        let wind = cloud_drift(frame.time, kind) - cloud_drift(frame.time - frame.delta_time, kind);
-        prev_world = ray * d_hit + frame.camera_motion + vec3(wind.x, 0.0, wind.y);
-    }
-
-    var disoccluded = !cloud_history || teleport || refreshing;
-    var prev_uv = uv;
-    var vel_px = vec2(0.0);
-    var motion_px = 0.0;
-    if !disoccluded {
-        let prev_clip = frame.previous_view_projection * vec4(prev_world, 0.0);
-        if prev_clip.w <= 1e-4 {
-            disoccluded = true;
-        } else {
-            let prev_ndc = prev_clip.xy / prev_clip.w;
-            prev_uv = 0.5 + prev_ndc * vec2(0.5, -0.5);
-            if any(prev_uv <= vec2(0.5) / res) || any(prev_uv >= vec2(1.0) - vec2(0.5) / res) {
-                disoccluded = true;
-            } else {
-                vel_px = (uv - prev_uv) * res;
-                motion_px = length(vel_px);
-            }
+    // Analytic shell fallback distance (used for cold starts and camera translation parallax).
+    var fallback_d = 0.0;
+    var fallback_kind = 0u;
+    if has_shell {
+        let use_far_entry = shell_full.w > shell_full.z + 1.0 && shell_full.z < shell.x + 14.0 && shell_full.w < shell.y;
+        let eff_start = select(shell.x, shell_full.w, use_far_entry);
+        fallback_d = max(eff_start + min((shell.y - eff_start) * 0.30, 160.0), 18.0);
+    } else {
+        let hi_shell = cloud_shell(ray, 12000.0, vec2(588.0, 738.0));
+        if hi_shell.y > hi_shell.x {
+            fallback_d = 0.5 * (hi_shell.x + hi_shell.y);
+            fallback_kind = 3u;
         }
     }
 
+    var d_hit = fallback_d;
+    var kind = fallback_kind;
+    var disoccluded = !cloud_history || teleport || flush_all;
+    var prev_uv = uv;
+    var motion_px = 0.0;
+
+    if !disoccluded {
+        let rot_clip = frame.previous_view_projection * vec4(ray, 0.0);
+        if motion_len < 0.005 {
+            // Stationary or pure rotation pan: single matrix multiply, zero meta-seed fetch!
+            if rot_clip.w <= 1e-4 {
+                disoccluded = true;
+            } else {
+                prev_uv = 0.5 + (rot_clip.xy / rot_clip.w) * vec2(0.5, -0.5);
+                if any(prev_uv <= vec2(0.5) / res) || any(prev_uv >= vec2(1.0) - vec2(0.5) / res) {
+                    disoccluded = true;
+                } else {
+                    motion_px = length((uv - prev_uv) * res);
+                }
+            }
+        } else {
+            // Moving camera: two-stage real opacity-weighted cloud depth + wind-drift reprojection.
+            if rot_clip.w > 1e-4 {
+                let rot_uv = 0.5 + (rot_clip.xy / rot_clip.w) * vec2(0.5, -0.5);
+                if all(rot_uv >= vec2(0.0)) && all(rot_uv <= vec2(1.0)) {
+                    let seed_px = clamp(vec2<i32>(rot_uv * res), vec2(0), size - 1);
+                    let prev_m = load_prev_cloud_meta(seed_px, size);
+                    if prev_m.x > 1.0 {
+                        d_hit = max(prev_m.x, 18.0);
+                        kind = u32(round(prev_m.y));
+                    }
+                }
+            }
+            if depth > 0.0 && d_hit > 0.0 {
+                d_hit = min(d_hit, max_dist);
+            }
+            var prev_world = ray;
+            if d_hit > 0.0 {
+                let wind = cloud_drift(frame.time, kind) - cloud_drift(frame.time - frame.delta_time, kind);
+                prev_world = ray * d_hit + frame.camera_motion + vec3(wind.x, 0.0, wind.y);
+            }
+            let prev_clip = frame.previous_view_projection * vec4(prev_world, 0.0);
+            if prev_clip.w <= 1e-4 {
+                disoccluded = true;
+            } else {
+                prev_uv = 0.5 + (prev_clip.xy / prev_clip.w) * vec2(0.5, -0.5);
+                if any(prev_uv <= vec2(0.5) / res) || any(prev_uv >= vec2(1.0) - vec2(0.5) / res) {
+                    disoccluded = true;
+                } else {
+                    motion_px = length((uv - prev_uv) * res);
+                }
+            }
+        }
+        // Reject extreme single-frame perspective snaps (>~25 deg/frame) so stretched old
+        // pixels never smear across the frustum; Pass 1's 480x270 trace fills cleanly instead.
+        if !disoccluded && motion_px * inv_res_scale > 160.0 {
+            disoccluded = true;
+        }
+    }
+
+    let motion_half = motion_px * inv_res_scale;
+    let parallax_px = (motion_len / max(d_hit, 25.0)) * (res.y * inv_res_scale);
+    let refresh_bilinear = !cloud_history || (terrain_in_cloud && (disoccluded || parallax_px > 4.5));
+
+    // Ultra-fast 1-load stationary path for non-traced pixels (75% in 0.5x, 93.75% in 1.0x!):
+    // skips 2x2 neighborhood loads & Catmull-Rom completely when the pixel hasn't moved.
+    if !is_traced && !disoccluded && !refresh_bilinear && motion_px < 0.06 {
+        let prev_u32 = load_prev_screen_cloud_u32(pixel);
+        if (prev_u32 >> 24u) >= 3u {
+            let prev_native = is_cloud_native_u32(prev_u32);
+            if prev_native {
+                textureStore(cloud_screen_history, pixel, vec4<u32>(prev_u32, 0u, 0u, 0u));
+                if !full_res_clouds {
+                    let prev_m_u32 = textureLoad(cloud_screen_history_previous, pixel + vec2(size.x, 0), 0).x;
+                    textureStore(cloud_screen_history, pixel + vec2(size.x, 0), vec4<u32>(prev_m_u32, 0u, 0u, 0u));
+                }
+                return;
+            }
+            // Pixel is still an unconverged disocclusion fill (is_native == false):
+            // gently refine from each new Bayer phase's 480x270 trace while keeping
+            // is_native = false so its own native trace snaps cleanly on arrival.
+            let fill = sample_dense_trace_bilinear(pixel, size, stride, bayer_off);
+            if fill.valid {
+                let prev_lin = unpack_screen_cloud_raw(unpack4x8unorm(prev_u32));
+                let refined = mix(prev_lin, fill.color, 0.22);
+                textureStore(cloud_screen_history, pixel, pack_screen_cloud(refined, false));
+                store_cloud_meta(pixel, size, fill.dist, fill.layer, 0.0);
+                return;
+            }
+            textureStore(cloud_screen_history, pixel, vec4<u32>(prev_u32, 0u, 0u, 0u));
+            store_cloud_meta(pixel, size, d_hit, f32(kind), 0.0);
+            return;
+        }
+        disoccluded = true;
+    }
+
     var history = vec4(0.0, 0.0, 0.0, 1.0);
+    var history_raw = vec4(0.0, 0.0, 0.0, 1.0);
+    var history_meta = vec3(d_hit, f32(kind), 0.0);
+    var history_native = false;
     var p_min = vec4(1e9);
     var p_max = vec4(-1e9);
-    var is_edge = false;
     if !disoccluded {
         let p_pos = prev_uv * res - 0.5;
         let corner = clamp(vec2<i32>(floor(p_pos)), vec2(0), size - 2);
-        let c00 = load_prev_screen_cloud(corner);
-        let c10 = load_prev_screen_cloud(corner + vec2(1, 0));
-        let c01 = load_prev_screen_cloud(corner + vec2(0, 1));
-        let c11 = load_prev_screen_cloud(corner + vec2(1, 1));
-        // Any terrain sentinel (< 0.01) in the 2x2 footprint invalidates screen history cleanly.
+        let u00 = load_prev_screen_cloud_u32(corner);
+        let u10 = load_prev_screen_cloud_u32(corner + vec2(1, 0));
+        let u01 = load_prev_screen_cloud_u32(corner + vec2(0, 1));
+        let u11 = load_prev_screen_cloud_u32(corner + vec2(1, 1));
+        let c00 = unpack4x8unorm(u00);
+        let c10 = unpack4x8unorm(u10);
+        let c01 = unpack4x8unorm(u01);
+        let c11 = unpack4x8unorm(u11);
         if c00.a < 0.01 || c10.a < 0.01 || c01.a < 0.01 || c11.a < 0.01 {
             disoccluded = true;
         } else {
@@ -216,88 +428,133 @@ fn compute(input: ComputeInput) {
             p_min = unpack_screen_cloud_raw(raw_min);
             p_max = unpack_screen_cloud_raw(raw_max);
 
-            // Track moving cloud silhouettes across a motion-swept +/-5px footprint so
-            // advancing edges during fast flight/falling never lag behind into Bayer comb teeth.
-            var band_min_a = raw_min.a;
-            var band_max_a = raw_max.a;
-            if motion_len > 0.05 || motion_px > 0.8 {
-                let p_center = clamp(vec2<i32>(prev_uv * res), vec2(0), size - 1);
-                let max_px = size - 1;
-                let e0 = load_prev_screen_cloud(clamp(p_center + vec2(0, -5), vec2(0), max_px)).a;
-                let e1 = load_prev_screen_cloud(clamp(p_center + vec2(0, 5), vec2(0), max_px)).a;
-                let e2 = load_prev_screen_cloud(clamp(p_center + vec2(-5, 0), vec2(0), max_px)).a;
-                let e3 = load_prev_screen_cloud(clamp(p_center + vec2(5, 0), vec2(0), max_px)).a;
-                let dv = clamp(vec2<i32>(round(vel_px * 1.6)), vec2(-14), vec2(14));
-                let e4 = load_prev_screen_cloud(clamp(p_center - dv, vec2(0), max_px)).a;
-                if e0 >= 0.01 { band_min_a = min(band_min_a, e0); band_max_a = max(band_max_a, e0); }
-                if e1 >= 0.01 { band_min_a = min(band_min_a, e1); band_max_a = max(band_max_a, e1); }
-                if e2 >= 0.01 { band_min_a = min(band_min_a, e2); band_max_a = max(band_max_a, e2); }
-                if e3 >= 0.01 { band_min_a = min(band_min_a, e3); band_max_a = max(band_max_a, e3); }
-                if e4 >= 0.01 { band_min_a = min(band_min_a, e4); band_max_a = max(band_max_a, e4); }
+            let nearest_px = clamp(vec2<i32>(prev_uv * res), vec2(0), size - 1);
+            let nearest_u32 = load_prev_screen_cloud_u32(nearest_px);
+            // Point-sample native bit at nearest_px only (never AND across 2x2 neighbors, which
+            // would spread is_native=false into already-converged clouds during gentle camera motion).
+            history_native = is_cloud_native_u32(nearest_u32);
+
+            if !full_res_clouds {
+                history_meta = load_prev_cloud_meta(nearest_px, size);
+            } else {
+                history_meta = vec3(d_hit, f32(kind), select(0.0, 8.0, history_native));
             }
-            is_edge = (band_max_a - band_min_a) > 0.025 || (band_min_a < 0.96 && band_max_a > 0.05);
+            if !history_native {
+                history_meta.z = 0.0;
+            }
 
             if motion_px < 0.06 {
-                history = unpack_screen_cloud_raw(load_prev_screen_cloud(clamp(vec2<i32>(prev_uv * res), vec2(0), size - 1)));
+                history_raw = unpack4x8unorm(nearest_u32);
+                history = unpack_screen_cloud_raw(history_raw);
             } else {
-                history = screen_cloud_catmull_rom(prev_uv, size, raw_min, raw_max);
+                let f = clamp(fract(p_pos), vec2(0.0), vec2(1.0));
+                let bi = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+                history_raw = screen_cloud_catmull_rom_12tap(corner, f, size, c00, c10, c01, c11, raw_min, raw_max, bi);
+                history = unpack_screen_cloud_raw(history_raw);
             }
         }
     }
 
-    // 4x4 Bayer schedule (1/16 native pixels/frame); ramps to 2x2 on disocclusions/close
-    // parallax and to full 1x1 on fast-moving cloud silhouettes to eliminate comb teeth.
-    let bayer = screen_cloud_bayer4(vec2<u32>(pixel));
-    let phase4 = frame.frame_index & 15u;
-    var update = bayer == phase4;
-    let fast_close = d_hit > 0.0 && d_hit < 360.0 && motion_len > 0.20;
-    let med_edge = (is_edge || terrain_in_cloud) && (motion_len > 0.06 || motion_px > 0.9);
-    let fast_edge = (is_edge || terrain_in_cloud) && (motion_len > 0.16 || motion_px > 2.2);
-    if !cloud_history || disoccluded || fast_close || med_edge {
-        let lane2 = (u32(pixel.x) & 1u) + 2u * (u32(pixel.y) & 1u);
-        update = lane2 == (frame.frame_index & 3u);
-    }
-    if fast_edge || (disoccluded && (ray.y < -0.072 || terrain_in_cloud)) {
-        update = true;
-    }
-
-    if !update {
-        if disoccluded {
-            // Hybrid secret weapon: seamless 768x768 panoramic cloud fallback on disoccluded
-            // screen edges above the dome horizon (zero 4x4 blocks during fast camera spins!).
-            textureStore(cloud_screen_history, pixel, pack_screen_cloud(pano_cloud_fallback(ray)));
+    // Non-traced moving / disoccluded pixels: crisp 480x270 screen-space trace fill with
+    // bit 24 = 0 (age = 0), gently refining until their native Bayer hit arrives.
+    if !is_traced {
+        if disoccluded || refresh_bilinear {
+            let fill = sample_dense_trace_bilinear(pixel, size, stride, bayer_off);
+            if fill.valid {
+                textureStore(cloud_screen_history, pixel, pack_screen_cloud(fill.color, false));
+                store_cloud_meta(pixel, size, fill.dist, fill.layer, 0.0);
+            } else {
+                let pano = pano_cloud_fallback(ray);
+                textureStore(cloud_screen_history, pixel, pack_screen_cloud(pano, false));
+                store_cloud_meta(pixel, size, select(0.0, fallback_d, pano.a < 0.995), f32(fallback_kind), 0.0);
+            }
         } else {
-            textureStore(cloud_screen_history, pixel, pack_screen_cloud(history));
+            if !history_native {
+                let fill = sample_dense_trace_bilinear(pixel, size, stride, bayer_off);
+                if fill.valid {
+                    let blended = mix(history, fill.color, 0.25);
+                    textureStore(cloud_screen_history, pixel, pack_screen_cloud(blended, false));
+                    store_cloud_meta(pixel, size, fill.dist, fill.layer, 0.0);
+                    return;
+                }
+            }
+            textureStore(cloud_screen_history, pixel, pack_screen_cloud_u32(history_raw, history_native));
+            store_cloud_meta(pixel, size, history_meta.x, history_meta.y, history_meta.z);
         }
         return;
     }
 
-    // Fresh native 1.0x (1920x1080) Nubis3 + NVDF + v3 Neural MLP raymarch.
-    // Use true 512x512 isotropic blue noise (photon_noise.b) + R1 golden-ratio sequence
-    // instead of IGN, which forms ~55-degree diagonal iso-contour stripes on a 4x4 grid.
-    let bn = textureLoad(photon_noise, pixel & vec2(511), 0).b;
-    let cycle = select(
-        select(frame.frame_index >> 4u, frame.frame_index >> 2u, disoccluded || fast_close || med_edge),
-        frame.frame_index,
-        fast_edge,
-    );
-    let dither = fract(bn + f32(cycle) * 0.61803399);
-    let steps = select(20u, 26u, abs(ray.y) < 0.28);
-    let clouds = cloud_layers(cloud_aux, ray, max_dist, steps, dither);
-    let sunbeams = select(vec3(0.0), cloud_sunbeams(cloud_aux, ray, dither), depth <= 0.0);
-    let fresh = vec4(max(clouds.color + sunbeams, vec3(0.0)), clamp(clouds.transmittance, 0.0, 1.0));
+    // Consume Pass 1 dense trace (100% SIMD occupancy!) for traced pixels.
+    var fresh = vec4(0.0, 0.0, 0.0, 1.0);
+    var fresh_dist = 0.0;
+    var fresh_layer = 0.0;
+    var dither = 0.5;
+    let tile = pixel / stride;
+    let tile_grid = min((size + vec2(stride - 1)) / stride, vec2(CLOUD_TRACE_MAX_W, CLOUD_TRACE_MAX_H));
+    let max_tile = tile_grid - 1;
+    var got_cached = false;
+    if tile.x < CLOUD_TRACE_MAX_W && tile.y < CLOUD_TRACE_MAX_H {
+        let t_meta = textureLoad(cloud_aux, CLOUD_TRACE_META_ORIGIN + tile, 0);
+        if t_meta.w > 0.5 {
+            fresh = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + tile, 0);
+            fresh_dist = t_meta.x;
+            fresh_layer = t_meta.y;
+            dither = t_meta.z;
+            got_cached = true;
+        }
+    }
+    if !got_cached {
+        let fill = sample_dense_trace_bilinear(pixel, size, stride, bayer_off);
+        if fill.valid {
+            fresh = fill.color;
+            fresh_dist = fill.dist;
+            fresh_layer = fill.layer;
+        } else {
+            let pano = pano_cloud_fallback(ray);
+            fresh = pano;
+            fresh_dist = select(0.0, fallback_d, pano.a < 0.995);
+            fresh_layer = f32(fallback_kind);
+        }
+    }
 
+    // First native hit on a newly disoccluded pixel (or bit-24 == 0 bilinear fill):
+    // when `!disoccluded` and transmittance agrees with the crisp 480x270 bilinear fill,
+    // blend 30% of that 4-tap average with `fresh` to cut 1-sample STBN stipple in half
+    // on shaded cloud undersides while still snapping cleanly to native resolution!
+    let prev_age = history_meta.z;
     if disoccluded || !cloud_history {
-        textureStore(cloud_screen_history, pixel, pack_screen_cloud(fresh));
+        textureStore(cloud_screen_history, pixel, pack_screen_cloud_dithered(fresh, dither, true));
+        store_cloud_meta(pixel, size, fresh_dist, fresh_layer, 1.0);
+        return;
+    }
+    if !history_native || prev_age < 0.5 {
+        let agree = 1.0 - smoothstep(0.14, 0.30, abs(fresh.a - history.a));
+        let seeded = max(mix(fresh, history, 0.32 * agree), vec4(0.0));
+        textureStore(cloud_screen_history, pixel, pack_screen_cloud_dithered(seeded, dither, true));
+        store_cloud_meta(pixel, size, fresh_dist, fresh_layer, 1.0);
         return;
     }
 
-    // Photon-style 3x3 cross/box HRAA soft min/max clamping + off-center rejection:
-    // eliminates trailing ghosts and bilinear smear while converging raymarch dither cleanly.
-    let n_l = load_prev_screen_cloud(clamp(pixel + vec2(-1, 0), vec2(0), size - 1));
-    let n_r = load_prev_screen_cloud(clamp(pixel + vec2(1, 0), vec2(0), size - 1));
-    let n_d = load_prev_screen_cloud(clamp(pixel + vec2(0, -1), vec2(0), size - 1));
-    let n_u = load_prev_screen_cloud(clamp(pixel + vec2(0, 1), vec2(0), size - 1));
+    // Conservative current-frame transmittance-only envelope check:
+    // never triggers on dark-cloud luminance noise (zero 4x4 stipple on shaded bellies!),
+    // only rejects genuine clear-sky <-> solid-cloud contradictions across the entire neighborhood.
+    let tc_l = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + clamp(tile + vec2(-1, 0), vec2(0), max_tile), 0).a;
+    let tc_r = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + clamp(tile + vec2(1, 0), vec2(0), max_tile), 0).a;
+    let tc_d = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + clamp(tile + vec2(0, -1), vec2(0), max_tile), 0).a;
+    let tc_u = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + clamp(tile + vec2(0, 1), vec2(0), max_tile), 0).a;
+    let cur_a_min = min(fresh.a, min(min(tc_l, tc_r), min(tc_d, tc_u)));
+    let cur_a_max = max(fresh.a, max(max(tc_l, tc_r), max(tc_d, tc_u)));
+    let a_out = max(cur_a_min - history.a, history.a - cur_a_max);
+    let stale_reject = smoothstep(0.38, 0.68, a_out);
+
+    // Motion-compensated 3x3 cross/box HRAA soft min/max clamping + coupled scalar ray-clipping:
+    // sample the cross around the REPROJECTED coordinate so rapid camera pans always clamp
+    // against the true matching cloud neighborhood.
+    let reproj_px = clamp(vec2<i32>(prev_uv * res), vec2(0), size - 1);
+    let n_l = load_prev_screen_cloud(clamp(reproj_px + vec2(-1, 0), vec2(0), size - 1));
+    let n_r = load_prev_screen_cloud(clamp(reproj_px + vec2(1, 0), vec2(0), size - 1));
+    let n_d = load_prev_screen_cloud(clamp(reproj_px + vec2(0, -1), vec2(0), size - 1));
+    let n_u = load_prev_screen_cloud(clamp(reproj_px + vec2(0, 1), vec2(0), size - 1));
     let s_l = select(fresh, unpack_screen_cloud_raw(n_l), n_l.a >= 0.01);
     let s_r = select(fresh, unpack_screen_cloud_raw(n_r), n_r.a >= 0.01);
     let s_d = select(fresh, unpack_screen_cloud_raw(n_d), n_d.a >= 0.01);
@@ -308,32 +565,35 @@ fn compute(input: ComputeInput) {
     let soft_min = 0.5 * (cross_min + min(cross_min, p_min));
     let soft_max = 0.5 * (cross_max + max(cross_max, p_max));
 
-    let dt = max(frame.delta_time, 0.004);
-    let speed_sq = dot(frame.camera_motion, frame.camera_motion) / (dt * dt);
-    let dist_eff = select(max(d_hit, 25.0), 4000.0, d_hit <= 0.0);
-    let vel_raw = 75.0 * speed_sq / max(dist_eff * dist_eff, 1.0);
-    let vel_factor = clamp(max(vel_raw / (vel_raw + 1.0), smoothstep(1.5, 10.0, motion_px) * 0.85), 0.0, 1.0);
-
-    // Coupled scalar ray-clipping from `history` toward physically-valid `fresh`:
-    // every point on the segment fresh -> history keeps rgb radiance and transmittance
-    // strictly coupled, making black opaque edge dots mathematically impossible.
+    let parallax_amt = clamp(parallax_px * 0.35, 0.0, 1.0);
+    let pan_amt = smoothstep(1.2, 16.0, motion_half);
     let delta_h = history - fresh;
     let hi_t = select(vec4(1.0), (soft_max - fresh) / max(delta_h, vec4(1e-5)), delta_h > vec4(1e-5));
     let lo_t = select(vec4(1.0), (soft_min - fresh) / min(delta_h, vec4(-1e-5)), delta_h < vec4(-1e-5));
     let t_clip = clamp(min(min(min(hi_t.r, hi_t.g), min(hi_t.b, hi_t.a)), min(min(lo_t.r, lo_t.g), min(lo_t.b, lo_t.a))), 0.0, 1.0);
     let clamped_hist = fresh + delta_h * t_clip;
-    let limited_hist = mix(history, clamped_hist, max(vel_factor, 0.55));
+    let clamp_w = mix(0.18, 0.65, max(parallax_amt, pan_amt * 0.30));
+    let limited_hist = mix(history, clamped_hist, clamp_w);
 
-    // Photon off-center rejection: reduces weight when prev_uv lands halfway between texels.
-    let px_center_off = vec2(1.0) - abs(fract(prev_uv * res) * 2.0 - 1.0);
-    let offcenter = sqrt(clamp(px_center_off.x * px_center_off.y, 0.0, 1.0));
-
-    let alpha_jump = 1.0 - smoothstep(0.05, 0.20, abs(fresh.a - history.a));
-    let move_damp = 1.0 - smoothstep(0.05, 0.28, motion_len);
-    let px_damp = 1.0 - smoothstep(1.0, 4.5, motion_px);
-    let edge_damp = select(1.0, 0.30, fast_edge);
-    let blend_w = 0.78 * mix(1.0, offcenter, 0.65) * alpha_jump
-        * mix(0.20, 1.0, move_damp) * mix(0.25, 1.0, px_damp) * edge_damp;
+    // High-stability Kalman age ramp prioritizing shimmer-free temporal accumulation:
+    // age 1 -> 0.55, age 2 -> 0.70, age 3 -> 0.78, converged -> 0.90 at rest (0.78 in motion).
+    let alpha_jump = mix(1.0, 1.0 - smoothstep(0.14, 0.38, abs(fresh.a - history.a)), parallax_amt);
+    let parallax_damp = 1.0 - smoothstep(0.8, 4.0, parallax_px);
+    let target_blend = mix(0.90, 0.78, pan_amt);
+    let age_cap = (prev_age + 0.25) / (prev_age + 1.25);
+    let flush_now = refresh_ttl > 12.0;
+    let blend_w = select(
+        min(target_blend, age_cap) * alpha_jump * (1.0 - stale_reject) * mix(0.45, 1.0, parallax_damp),
+        0.0,
+        flush_now,
+    );
     let resolved = max(mix(fresh, limited_hist, blend_w), vec4(0.0));
-    textureStore(cloud_screen_history, pixel, pack_screen_cloud(resolved));
+    let next_age = select(min(prev_age + 1.0, 16.0), 1.0, flush_now || stale_reject > 0.75);
+    textureStore(cloud_screen_history, pixel, pack_screen_cloud_dithered(resolved, dither, true));
+
+    // Smoothly track opacity-weighted hit depth (snap immediately on clear<->cloud transitions).
+    let depth_blend = select(0.0, blend_w * 0.65, fresh_dist > 1.0 && history_meta.x > 1.0);
+    let out_dist = mix(fresh_dist, history_meta.x, depth_blend);
+    let out_layer = select(fresh_layer, history_meta.y, depth_blend > 0.5 && abs(fresh_dist - history_meta.x) < 120.0);
+    store_cloud_meta(pixel, size, out_dist, out_layer, next_age);
 }

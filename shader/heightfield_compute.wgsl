@@ -2,13 +2,6 @@
 // Scrolls integer texels cleanly with camera motion (zero blur) and stamps exact
 // world-space terrain heights via 7-step vertical binary search against scene_depth
 // (100% convergence on steep mountains, cliffs, and valleys out to 512 blocks).
-fn hf_linear_z(depth: f32) -> f32 {
-    let p = frame.projection_inverse;
-    let z = p[2].z * depth + p[3].z;
-    let w = p[2].w * depth + p[3].w;
-    return abs(z) / max(abs(w), 1e-6);
-}
-
 fn hf_binary_search_depth(rel_xz: vec2<f32>, cam_y: f32, world_to_clip: mat4x4<f32>) -> vec2<f32> {
     // Quick horizontal frustum reject before binary search.
     let mid_clip = world_to_clip * vec4(rel_xz.x, 0.0, rel_xz.y, 1.0);
@@ -50,8 +43,8 @@ fn hf_binary_search_depth(rel_xz: vec2<f32>, cam_y: f32, world_to_clip: mat4x4<f
             y_hi = y_mid;
             continue;
         }
-        let col_z = hf_linear_z(ndc.z);
-        let scene_z = hf_linear_z(d);
+        let col_z = linear_z(ndc.z);
+        let scene_z = linear_z(d);
         let hit = view_position(uv, d);
         let err = length(hit.xz - rel_xz);
         if err < best_err {
@@ -72,14 +65,51 @@ fn hf_binary_search_depth(rel_xz: vec2<f32>, cam_y: f32, world_to_clip: mat4x4<f
     return vec2(0.0, 0.0);
 }
 
+// Coarse 64x64 translucent shadow presence tile mask stored in world_volumes[0..63, 0..63].b
+// (unscrolled in shadow UV space): lets dry terrain skip shadow_map_translucent sampling
+// while keeping 100% accuracy for stained glass and underwater casters.
+fn translucent_shadow_tile_mask(tile: vec2<i32>) -> f32 {
+    if !pack_shadow_active() {
+        return 0.0;
+    }
+    let prev = textureLoad(world_volumes_previous, tile, 0).b;
+    let sh_size = pack_shadow_size();
+    let max_sh = sh_size - 1;
+    let tile_span = vec2<f32>(sh_size) * (1.0 / 64.0);
+    let origin = vec2<f32>(tile) * tile_span - vec2(4.0);
+    let step_px = (tile_span + vec2(8.0)) * 0.25;
+    let ph = frame.frame_index & 3u;
+    let jx = f32(ph & 1u) * 0.5 + 0.25;
+    let jy = f32(ph >> 1u) * 0.5 + 0.25;
+    var hit = 0.0;
+    for (var sy = 0; sy < 4; sy += 1) {
+        for (var sx = 0; sx < 4; sx += 1) {
+            let p = clamp(vec2<i32>(origin + (vec2<f32>(f32(sx) + jx, f32(sy) + jy)) * step_px), vec2(0), max_sh);
+            let d_trans = pack_shadow_depth(p, true);
+            let d_solid = pack_shadow_depth(p, false);
+            if d_trans < d_solid - 0.00005 {
+                hit = 1.0;
+                break;
+            }
+        }
+        if hit > 0.5 {
+            break;
+        }
+    }
+    // 8-frame persistence prevents any edge flicker during camera motion.
+    return max(hit, max(prev - 0.125, 0.0));
+}
+
 fn compute(input: ComputeInput) {
     let size = vec2<i32>(i32(HF_SIZE), i32(HF_SIZE));
     if !input.in_bounds || any(vec2<i32>(input.cell.xy) >= size) {
         return;
     }
     let cell = vec2<i32>(input.cell.xy);
+    let is_trans_tile = cell.x < 64 && cell.y < 64;
+    let trans_mask = select(0.0, translucent_shadow_tile_mask(cell), is_trans_tile && frame.dimension == 0 && shadows);
     if !cached_distant_shadows || !shadows || frame.dimension != 0 {
-        textureStore(world_volumes, cell, vec4(0.0));
+        textureStore(world_volumes, cell, vec4(0.0, 0.0, trans_mask, 0.0));
         return;
     }
 
@@ -100,7 +130,7 @@ fn compute(input: ComputeInput) {
     let lane = (input.cell.x & 1u) + 2u * (input.cell.y & 1u);
     let phase = frame.frame_index & 3u;
     if lane != phase && state.g > 0.5 {
-        textureStore(world_volumes, cell, vec4(state.rgb, min(state.a + 1.0, 64.0)));
+        textureStore(world_volumes, cell, vec4(state.rg, select(state.b, trans_mask, is_trans_tile), min(state.a + 1.0, 64.0)));
         return;
     }
 
@@ -148,5 +178,5 @@ fn compute(input: ComputeInput) {
         }
     }
 
-    textureStore(world_volumes, cell, vec4(found_y, found_conf, found_src, 0.0));
+    textureStore(world_volumes, cell, vec4(found_y, found_conf, select(found_src, trans_mask, is_trans_tile), 0.0));
 }

@@ -27,3 +27,8 @@ fn photon_ambient_irradiance() -> vec3<f32> {
 fn solar_atmosphere_light() -> vec3<f32> {
     return textureLoad(sky_lighting, vec2(2, SKY_LIGHT_ROW), 0).rgb;
 }
+
+fn regional_ground_albedo() -> vec3<f32> {
+    let g = textureLoad(sky_lighting, GROUND_ALBEDO_CELL, 0);
+    return select(vec3(0.14, 0.17, 0.10), g.rgb, g.a > 0.5);
+}

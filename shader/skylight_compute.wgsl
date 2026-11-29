@@ -91,4 +91,11 @@ fn compute(input: ComputeInput) {
         let light = mix(irradiance(normal) * calibrated_gain, ambient, 0.12);
         textureStore(cloud_aux, offset + vec2<i32>(pixel), vec4(light, 1.0));
     }
+    // Bake 6-face Valve Ambient Cube (+X,-X,+Y,-Y,+Z,-Z) into 1 L1 cache line of cloud_aux
+    // so material.wgsl evaluates directional skylight with zero bilinear sampler fetches.
+    if lane < 6u {
+        let axis_dir = ambient_cube_axis(lane);
+        let cube_light = mix(irradiance(axis_dir) * calibrated_gain, ambient, 0.12);
+        textureStore(cloud_aux, SKYLIGHT_CUBE_ORIGIN + vec2<i32>(i32(lane), 0), vec4(cube_light, 1.0));
+    }
 }

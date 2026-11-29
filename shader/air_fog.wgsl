@@ -16,15 +16,10 @@ fn fog_shadow(position: vec3<f32>) -> vec3<f32> {
     if fade >= 1.0 {
         return vec3(cloud_vis);
     }
-    var light: vec3<f32>;
-    if colored_shafts && frame.has_shadow == 0u {
-        light = ray_shadow_filtered(p.xy, ray_shadow_volume(p.xy, p.z), false);
-    } else {
-        let solid = pack_shadow_compare(p.xy, p.z, false);
-        light = vec3(solid);
-        if colored_shafts {
-            light = shadow_transmission(p.xy, p.z, solid);
-        }
+    let solid = pack_shadow_compare(p.xy, p.z, false);
+    var light = vec3(solid);
+    if colored_shafts {
+        light = shadow_transmission(p.xy, p.z, solid);
     }
     return mix(light, vec3(1.0), fade) * cloud_vis;
 }
@@ -135,14 +130,4 @@ fn use_volume_composite() -> bool {
     return frame.dimension == 0 && (use_underwater_fog()
         || (frame.eye_in == 0u && (fog_strength > 0.0 || (volumetric_clouds && cloud_cover > 0.0)
             || (rainbows && frame.wetness > 0.0))));
-}
-
-fn clouds_at(_ray: vec3<f32>, _depth: f32, _distance: f32, _pixel: vec2<f32>) -> vec4<f32> {
-    // All Overworld clouds (both open-sky and terrain-clipped) now render uniformly at native
-    // 1.0x resolution in cloud_screen_compute.wgsl + composite.wgsl for zero terrain seam.
-    return vec4(0.0, 0.0, 0.0, 1.0);
-}
-
-fn cloud_transmittance_at(_ray: vec3<f32>, _depth: f32, _distance: f32, _pixel: vec2<f32>) -> f32 {
-    return 1.0;
 }

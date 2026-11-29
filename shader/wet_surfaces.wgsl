@@ -50,33 +50,40 @@ fn apply_wet_surface(input: MaterialInput, normal: vec3<f32>, porosity: f32) -> 
     if input.light.y > 0.65 && porosity > 0.20 && world.y >= 61.95 && world.y <= 63.45 {
         let wave_wobble = (textureSampleLevel(wave_noise, wave_noise_sampler, world.xz * 0.09, 0.0).g - 0.5) * 0.22;
         let bank_band = select(0.0, 1.0 - smoothstep(62.82, 63.35, world.y + wave_wobble), abs(input.normal.y) < 0.5);
-        let bar_band = select(0.0, 1.0 - smoothstep(62.65, 62.98, world.y + wave_wobble * 0.5), input.normal.y > 0.9);
+        let bar_band = select(0.0, 1.0 - smoothstep(62.72, 63.26, world.y + wave_wobble * 0.5), input.normal.y > 0.9);
         let capillary = max(bank_band, bar_band) * smoothstep(0.65, 0.90, input.light.y);
         if capillary > 0.001 {
-            darkening *= 1.0 - capillary * (0.18 + 0.28 * porosity);
-            film = max(film, capillary * (0.28 + 0.22 * (1.0 - porosity)));
+            darkening *= 1.0 - capillary * (0.28 + 0.34 * porosity);
+            film = max(film, capillary * (0.34 + 0.24 * (1.0 - porosity)));
         }
     }
 
     if frame.wetness <= 0.0 || frame.temperature < 0.15
-        || frame.downfall <= 0.0 || input.normal.y < 0.95 || input.light.y < 0.9 {
+        || frame.downfall <= 0.0 || input.normal.y < 0.95 || input.light.y < 0.72 {
         return WetSurface(darkening, film, wet_normal);
     }
 
-    // Two-octave puddle field for natural pooling and crisp wet rims.
-    let broad = textureSampleLevel(wave_noise, wave_noise_sampler, world.xz * 0.022, 0.0).a;
-    let detail = textureSampleLevel(wave_noise, wave_noise_sampler, world.xz * 0.085 + vec2(0.37, 0.61), 0.0).g;
-    let puddle_field = 0.72 * broad + 0.28 * detail;
+    // Two-octave puddle field at natural Minecraft block scale (~6-10m puddle clusters with ~2-3m
+    // organic lobes) using .a (ch1 med 0.533) + rotated .r (ch0 med 0.427) of LA wave_noise.
+    // Standing liquid puddles retain mirror smoothness for crisp Terrain SSR & distinct wet/dry rims.
+    let broad = textureSampleLevel(wave_noise, wave_noise_sampler, world.xz * 0.062, 0.0).a;
+    let rot_xz = vec2(world.x * 0.80 - world.z * 0.60, world.x * 0.60 + world.z * 0.80);
+    let detail = textureSampleLevel(wave_noise, wave_noise_sampler, rot_xz * 0.185 + vec2(0.37, 0.61), 0.0).r;
+    let puddle_field = 0.70 * broad + 0.30 * detail;
 
-    let exposure = smoothstep(0.9, 1.0, input.light.y);
+    let exposure = smoothstep(0.72, 0.96, input.light.y);
     let wet = frame.wetness * exposure;
-    let wet_rim = smoothstep(0.32, 0.52, puddle_field) * wet;
-    let meniscus = smoothstep(0.40, 0.47, puddle_field) * (1.0 - smoothstep(0.49, 0.56, puddle_field)) * wet;
-    let pool = smoothstep(0.46, 0.58, puddle_field) * wet;
-    let rain_film = pool * (1.0 - 0.68 * porosity);
+    let pool_lo = mix(0.45, 0.51, porosity);
+    let pool_hi = pool_lo + 0.055;
+    let wet_rim = smoothstep(pool_lo - 0.12, pool_lo + 0.01, puddle_field) * wet;
+    let meniscus = smoothstep(pool_lo - 0.05, pool_lo + 0.005, puddle_field)
+        * (1.0 - smoothstep(pool_lo + 0.015, pool_hi + 0.025, puddle_field)) * wet;
+    let pool = smoothstep(pool_lo, pool_hi, puddle_field) * wet;
+    let damp_sheen = wet_rim * (0.36 * (1.0 - 0.40 * porosity));
+    let rain_film = max(pool * mix(0.98, 0.90, porosity), damp_sheen);
     film = max(film, rain_film);
     // Capillary puddle-rim darkening mimics water wicked into porous stone/dirt at puddle edges.
-    darkening *= 1.0 - wet * (0.07 + 0.14 * porosity) - wet_rim * (0.14 + 0.24 * porosity) - meniscus * 0.12 * porosity;
+    darkening *= 1.0 - wet * (0.07 + 0.14 * porosity) - wet_rim * (0.14 + 0.24 * porosity) - meniscus * 0.14 * porosity;
 
     wet_normal = normalize(mix(normal, input.normal, rain_film));
     if rain_film > 0.05 && frame.rain > 0.0 && dot(input.position, input.position) < 900.0 {
@@ -88,7 +95,7 @@ fn apply_wet_surface(input: MaterialInput, normal: vec3<f32>, porosity: f32) -> 
             + rain_splash_slope(world.xz, 1.85, 1.62, vec2(17.3, 9.1))
             + rain_splash_slope(world.xz, 2.35, 1.12, vec2(-11.4, 23.7)) * 0.65;
         let ripple = normalize(vec3(wind_slope.x + splash.x, 1.0, wind_slope.y + splash.y));
-        wet_normal = normalize(mix(wet_normal, ripple, 0.64 * rain_film * frame.rain));
+        wet_normal = normalize(mix(wet_normal, ripple, 0.36 * rain_film * frame.rain));
     }
     return WetSurface(darkening, film, wet_normal);
 }

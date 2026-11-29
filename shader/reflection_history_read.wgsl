@@ -40,48 +40,82 @@ fn refl_reinhard_inv(rgb: vec3<f32>) -> vec3<f32> {
     return c / (1.0 - c);
 }
 
-fn reflected_history(position: vec3<f32>, current: vec3<f32>, roughness: f32) -> vec3<f32> {
+// Depth-validated 2x2 bilinear post-lit radiance lookup from taa_history_previous.
+// Returns vec4(resolved_radiance, history_weight) so callers can preserve post-composite
+// GTAO, SSILVB GI, distant cached shadows, and volumetric clouds inside reflections
+// without double-applying camera-to-hit aerial perspective.
+fn reflected_history_ex(position: vec3<f32>, current: vec3<f32>, roughness: f32) -> vec4<f32> {
     if !temporal_reflections || frame.delta_time <= 0.0 || frame.delta_time > 0.16 {
-        return current;
+        return vec4(current, 0.0);
     }
     let previous_position = position + frame.camera_motion;
     let clip = frame.previous_view_projection * vec4(previous_position, 1.0);
     if clip.w <= 0.01 || any(abs(clip.xy) >= vec2(clip.w)) {
-        return current;
+        return vec4(current, 0.0);
     }
     let uv = 0.5 + clip.xy / clip.w * vec2(0.5, -0.5);
     let size = vec2<i32>(textureDimensions(taa_history_previous));
-    let center = clamp(vec2<i32>(uv * vec2<f32>(size)), vec2(0), size - 1);
+    let size_f = vec2<f32>(size);
     let expected = length(previous_position);
-    let tolerance = max(0.28, 0.045 * expected);
-    let history = textureLoad(taa_history_previous, center, 0);
-    if history.a <= 0.0 || abs(history.a - expected) >= tolerance {
-        return current;
-    }
+    let tolerance = max(0.32, 0.048 * expected);
 
-    var color_tm = refl_reinhard(history.rgb);
-    var weight = 1.0;
-    if roughness > 0.10 {
+    // 2x2 depth-validated bilinear tap prevents sky halos bleeding into treetop/cliff silhouettes.
+    let pos_f = uv * size_f - 0.5;
+    let base = vec2<i32>(floor(pos_f));
+    let frac = fract(pos_f);
+    var color_tm = vec3(0.0);
+    var w_sum = 0.0;
+    for (var tap = 0u; tap < 4u; tap += 1u) {
+        let off = vec2<i32>(i32(tap & 1u), i32(tap >> 1u));
+        let q = clamp(base + off, vec2(0), size - 1);
+        let sample_val = textureLoad(taa_history_previous, q, 0);
+        if sample_val.a > 0.0 {
+            let depth_w = 1.0 - smoothstep(0.32 * tolerance, tolerance, abs(sample_val.a - expected));
+            if depth_w > 0.0 {
+                let axis = select(1.0 - frac, frac, off == vec2(1));
+                let w = axis.x * axis.y * depth_w;
+                color_tm += refl_reinhard(sample_val.rgb) * w;
+                w_sum += w;
+            }
+        }
+    }
+    if w_sum <= 0.05 {
+        return vec4(current, 0.0);
+    }
+    let bil_w = clamp(w_sum, 0.0, 1.0);
+    if roughness > 0.12 {
+        let center = clamp(vec2<i32>(uv * size_f), vec2(0), size - 1);
         let radius = 1 + i32(roughness * 4.0);
         for (var tap = 0u; tap < 4u; tap += 1u) {
             let quad = vec2<i32>(i32(tap & 1u), i32(tap >> 1u)) * 2 - 1;
             let offset = clamp(center + quad * radius, vec2(0), size - 1);
             let sample_value = textureLoad(taa_history_previous, offset, 0);
-            let blend = 1.0 - smoothstep(0.0, tolerance, abs(sample_value.a - expected));
             if sample_value.a > 0.0 {
+                let blend = (1.0 - smoothstep(0.0, tolerance, abs(sample_value.a - expected))) * 0.45;
                 color_tm += blend * refl_reinhard(sample_value.rgb);
-                weight += blend;
+                w_sum += blend;
             }
         }
     }
     let current_tm = refl_reinhard(current);
-    let hist_tm = color_tm / weight;
-    let range = vec3(0.14 + 0.18 * roughness);
-    let clipped_tm = clamp(hist_tm, current_tm - range, current_tm + range);
-    return refl_reinhard_inv(mix(current_tm, clipped_tm, 0.62));
+    let hist_tm = color_tm / w_sum;
+    // Shadow-preserving asymmetric clamp: permits GTAO & distant shadow darkening from
+    // taa_history_previous while preventing dynamic flash/entity ghosts.
+    let lo = max(vec3(0.0), current_tm * 0.16 - vec3(0.02));
+    let hi = min(vec3(0.9995), current_tm * (1.38 + 0.35 * roughness) + vec3(0.14 + 0.14 * roughness));
+    let clipped_tm = clamp(hist_tm, lo, hi);
+    let hist_w = bil_w * 0.88;
+    return vec4(refl_reinhard_inv(mix(current_tm, clipped_tm, hist_w)), hist_w);
+}
+
+fn reflected_history(position: vec3<f32>, current: vec3<f32>, roughness: f32) -> vec3<f32> {
+    return reflected_history_ex(position, current, roughness).rgb;
 }
 
 fn reflected_aerial_color(color: vec3<f32>, ray: vec3<f32>, distance: f32, sky_access: f32) -> vec3<f32> {
+    if distance <= 0.001 {
+        return color;
+    }
     let density = mix(0.0012, 0.010, frame.rain) + 0.0015 * weather_humidity();
     let haze = 1.0 - exp(-density * distance * sky_access);
     return mix(color, atmosphere(ray), haze);

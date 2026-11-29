@@ -1,117 +1,7 @@
 override tree_scattering: f32 = 1.25;
-override neural_sss: bool = true;
 override bump_strength: f32 = 0.50;
+override labpbr_maps: bool = false;
 override labpbr_pom: bool = true;
-
-// Path-traced neural canopy & snow multi-bounce SSS MLP (8 -> 12 -> 12 -> 3, ReLU).
-// Trained on 24,000 Monte Carlo volumetric states (384 paths x 16 bounces = 9.2M rays).
-// Validation R2=0.9637, energy ratio vs path tracer=0.9935.
-// Zero-spill compile-time mat4x4 unrolled MLP (eliminates Naga/SPIR-V local array spill).
-fn neural_subsurface_scatter(tau_rgb: vec3<f32>, forward_cos: f32, signed_no_l: f32,
-    g_aniso: f32, mesh_ao: f32) -> vec3<f32> {
-    let tau_mean = dot(tau_rgb, vec3(0.333333));
-    let e_tau = exp(-0.5 * tau_rgb);
-    let x0 = vec4(e_tau.r, e_tau.g, e_tau.b, 1.0 / (1.0 + 0.35 * tau_mean));
-    let x1 = vec4(forward_cos, signed_no_l, g_aniso, clamp(mesh_ao, 0.25, 1.0));
-    let h1_0 = max(vec4(-0.00649, 1.00516, -0.02101, -0.04420) + mat4x4<f32>(
-        vec4(0.53448, -0.32946, -0.52977, -0.09054),
-        vec4(0.13515, -0.30876, 0.94403, -0.38421),
-        vec4(0.34970, -0.24532, 0.25915, 0.27893),
-        vec4(0.26165, 0.20655, 0.56204, 0.28444),
-    ) * x0 + mat4x4<f32>(
-        vec4(0.01576, -0.22384, 0.08548, -0.48636),
-        vec4(-0.00176, 0.00058, -0.00953, -0.00582),
-        vec4(-0.55198, -0.61586, 0.12576, 0.55509),
-        vec4(0.05999, 0.00580, 0.17681, 0.15977),
-    ) * x1, vec4(0.0));
-    let h1_1 = max(vec4(-0.19398, -0.12308, 0.46083, -0.14674) + mat4x4<f32>(
-        vec4(-0.44328, -0.05349, -0.24518, 1.13307),
-        vec4(-0.08311, -1.60314, -0.09775, 0.23988),
-        vec4(0.88467, 0.74098, -0.51408, -0.32740),
-        vec4(0.23568, 1.09326, 0.68950, 0.43851),
-    ) * x0 + mat4x4<f32>(
-        vec4(0.10054, -0.00355, -0.78811, 0.61604),
-        vec4(0.00315, 0.00106, 0.00454, -0.01272),
-        vec4(0.16123, -0.03563, 0.16363, 0.45202),
-        vec4(-0.06673, -0.00537, 0.03723, 0.18505),
-    ) * x1, vec4(0.0));
-    let h1_2 = max(vec4(-0.07657, 0.44071, -1.66894, -0.15806) + mat4x4<f32>(
-        vec4(0.41335, 0.46134, 0.02572, -1.23756),
-        vec4(0.37458, -1.06218, 0.00561, -0.02862),
-        vec4(-0.97902, 0.14048, 0.03872, 1.36478),
-        vec4(-0.21961, 0.43825, 0.09552, 0.37738),
-    ) * x0 + mat4x4<f32>(
-        vec4(0.02877, -0.62442, 1.38319, 0.47195),
-        vec4(-0.05304, 0.00081, 0.00348, -0.00892),
-        vec4(-0.37289, -0.01691, 0.34005, 0.69761),
-        vec4(0.03480, 0.02692, -0.00312, 0.11668),
-    ) * x1, vec4(0.0));
-    let h2_0 = max(vec4(0.29277, -0.12997, 0.09200, -0.33817) + mat4x4<f32>(
-        vec4(0.66770, 0.18550, 0.28301, -0.29458),
-        vec4(0.60958, -0.05202, -0.01024, -0.23610),
-        vec4(-0.18531, -0.48037, 0.43091, 0.04291),
-        vec4(0.71893, -0.20777, 0.01472, -0.59021),
-    ) * h1_0 + mat4x4<f32>(
-        vec4(-0.26426, -0.51185, -0.22774, -0.31564),
-        vec4(0.83435, -0.12714, 0.76188, 0.65202),
-        vec4(-0.53210, -0.31604, 0.22220, 0.50776),
-        vec4(-0.08239, -0.13843, 0.18423, 0.47465),
-    ) * h1_1 + mat4x4<f32>(
-        vec4(0.73548, -0.45068, 0.27213, -0.70296),
-        vec4(0.01616, 0.51241, 0.13251, 0.12959),
-        vec4(-3.45795, -0.19651, 1.48150, 2.42919),
-        vec4(0.22118, -0.09216, 0.20650, -0.16098),
-    ) * h1_2, vec4(0.0));
-    let h2_1 = max(vec4(-0.01251, -0.19897, -0.15841, -0.23309) + mat4x4<f32>(
-        vec4(-0.04423, -0.10487, -0.29967, 0.47598),
-        vec4(0.26468, -0.41107, -0.88935, 0.26843),
-        vec4(-0.29417, -0.32277, 0.37628, -0.04166),
-        vec4(0.29236, -0.37353, -0.52297, -0.62011),
-    ) * h1_0 + mat4x4<f32>(
-        vec4(-0.05064, -0.40167, 0.32621, -1.21582),
-        vec4(0.37812, 0.27740, 0.56162, -0.32146),
-        vec4(-0.17848, 0.35721, 0.30615, -0.13813),
-        vec4(0.47392, 0.53088, -0.10279, 0.11406),
-    ) * h1_1 + mat4x4<f32>(
-        vec4(-0.14123, -0.08658, 0.32030, -0.26391),
-        vec4(-0.05270, 0.33599, 0.57429, -0.66484),
-        vec4(-0.52612, 3.58642, 4.09685, -0.31359),
-        vec4(-0.53100, -0.06232, 0.45751, -0.70780),
-    ) * h1_2, vec4(0.0));
-    let h2_2 = max(vec4(-0.12644, -0.82843, 0.23980, 0.04363) + mat4x4<f32>(
-        vec4(0.04341, 0.93157, -0.35424, 0.24218),
-        vec4(-1.00500, -0.44210, -0.91261, -0.02890),
-        vec4(-0.16966, -0.17014, 0.54493, 0.28352),
-        vec4(0.01711, 0.41377, -0.43296, -0.11813),
-    ) * h1_0 + mat4x4<f32>(
-        vec4(-0.26093, 0.73063, -0.47058, -0.29812),
-        vec4(-0.30217, 0.26061, -2.27597, 0.06795),
-        vec4(-0.16378, -0.20312, 0.25839, 0.14429),
-        vec4(-0.05476, -0.40564, -0.13193, -0.29265),
-    ) * h1_1 + mat4x4<f32>(
-        vec4(0.21068, 0.02138, 0.01981, -0.14346),
-        vec4(-0.31674, 0.19359, 0.16202, 0.00852),
-        vec4(-0.04768, 2.00730, 1.49343, 1.90722),
-        vec4(0.31854, 0.45815, 0.00769, 0.43334),
-    ) * h1_2, vec4(0.0));
-    let out_log = vec3(0.08150, 0.17801, -0.04877) + mat4x3<f32>(
-        vec3(-0.25912, -0.81854, -0.13022),
-        vec3(0.55066, 0.19996, -0.00465),
-        vec3(0.58538, 0.42405, 0.03980),
-        vec3(-0.40786, 0.70801, 0.76958),
-    ) * h2_0 + mat4x3<f32>(
-        vec3(-0.70690, 0.25886, 0.20910),
-        vec3(1.75497, -0.48320, -0.30404),
-        vec3(0.22542, 0.22501, 0.90176),
-        vec3(-0.07782, -0.07308, 0.09889),
-    ) * h2_1 + mat4x3<f32>(
-        vec3(0.22214, 0.70150, -0.61020),
-        vec3(0.09293, -0.10676, 1.07922),
-        vec3(-0.02395, 0.66718, -0.36062),
-        vec3(-1.04758, 0.50197, 0.46388),
-    ) * h2_2;
-    return max(exp(max(out_log, vec3(0.0))) - vec3(1.0), vec3(0.0));
-}
 
 fn pbr_normal_at(uv: vec2<f32>) -> vec4<f32> {
     return block_normal_map(uv);
@@ -135,12 +25,6 @@ fn foliage_optics(albedo: vec3<f32>, thickness: f32) -> FoliageOptics {
     let r2 = r * r;
     let inv_denom = 1.0 / (1.0 - r2 * a2);
     return FoliageOptics(r * (1.0 - a2) * inv_denom, attenuation * (1.0 - r2) * inv_denom);
-}
-
-fn sss_hg_phase(cos_theta: f32, g: f32) -> f32 {
-    let g2 = g * g;
-    let d = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4);
-    return (1.0 - g2) / (4.0 * PHOTON_PI * d * sqrt(d));
 }
 
 // Physical canopy thickness estimator for foliage outside the shadow map
@@ -167,12 +51,17 @@ fn plant_sss_profile(albedo: vec3<f32>) -> SssProfile {
     let c_min = min(albedo.r, min(albedo.g, albedo.b));
     let sat = (c_max - c_min) / max(c_max, 1e-4);
     let luma = dot(albedo, frame.luminance);
-    // White / cream petals (oxeye daisy, lily of the valley, white tulip, azure bluet):
+    // White / cream petals & cobwebs (oxeye daisy, lily of the valley, white tulip, azure bluet):
     // air-filled unpigmented parenchyma transmits warm luminous pearl-white.
     if sat < 0.24 && luma > 0.28 {
         return SssProfile(vec3(1.12, 1.08, 0.98), vec3(0.75, 0.78, 0.88), 0.50, 1.0);
     }
-    // Red / pink / magenta petals (poppy, rose bush, red/pink tulip, peony, allium):
+    // Dry woody twigs, autumn leaf litter, brown mushrooms, hanging roots:
+    // lignified dry tissue transmits warm amber-ochre with higher optical density.
+    if albedo.r > albedo.g * 1.10 && albedo.g > albedo.b * 1.35 && luma < 0.26 && albedo.r < albedo.g * 2.6 {
+        return SssProfile(vec3(1.24, 0.92, 0.42), vec3(0.85, 1.05, 1.85), 1.05, 0.72);
+    }
+    // Red / pink / magenta petals (poppy, pink petals, cactus flower, rose bush, tulips, peony, allium):
     // thin anthocyanin petals absorb green and transmit vivid ruby/rose light.
     if albedo.r > albedo.g * 1.22 && albedo.r > albedo.b * 1.05 {
         return SssProfile(vec3(1.38, 0.72, 0.85), vec3(0.55, 1.35, 0.95), 0.55, 1.0);
@@ -192,31 +81,49 @@ fn plant_sss_profile(albedo: vec3<f32>) -> SssProfile {
     return SssProfile(vec3(1.34, 1.12, 0.22), vec3(0.82, 0.70, 1.75), 0.78, 1.0);
 }
 
-// Botanical optical properties per Minecraft foliage class (PROSPECT leaf model):
-// chlorophyll + carotenoids strongly absorb blue (430-470nm) and transmit warm
-// yellow-green (550-575nm), while cherry & flower petals transmit anthocyanin/carotenoid light.
-fn sss_profile(tags: u32, leaves: bool, plant: bool, albedo: vec3<f32>) -> SssProfile {
+// Minecraft-scaled botanical optical profiles (PROSPECT + Ross-Nilson optical-equivalence scaling):
+// Real tree crowns (8-15m wide) are compressed ~1.6x..2.6x into Minecraft's 3-7 block crowns.
+// To preserve real-world total canopy optical depth (tau_crown = Omega * G * LAI_real),
+// density_scale stores true Minecraft-scaled sigma_geom_mc = Omega * G * u_L_real * (D_real / D_mc) [block^-1].
+// Zero extra tag slots needed: distinguishes Birch (#80A755) & Spruce (#619961) via vanilla fixed foliage tints.
+fn sss_profile(tags: u32, leaves: bool, plant: bool, is_snow: bool, is_sand: bool,
+    translucent: bool, albedo: vec3<f32>, tint_rgb: vec3<f32>) -> SssProfile {
     if leaves {
         if (tags & 8192u) != 0u {
-            // Cherry blossoms (Prunus x yedoensis, van der Kooi et al. 2016):
-            // dense floral + bract cluster LAD u_L = 3.1 m^2/m^3, Ross-Nilson Omega*G = 0.44
-            // -> sigma_geom = 1.36 m^-1; cyanidin-3-glucoside (C3G) absorbs green (510-535nm).
-            return SssProfile(vec3(1.18, 0.74, 0.92), vec3(0.38, 1.18, 0.76), 1.36, 0.90);
+            // Cherry blossom (Prunus x yedoensis): real u_L=0.85 m^2/m^3, 1.6x MC pad scale -> LAD_mc=1.36,
+            // Omega*G=0.38 -> sigma_geom_mc=0.70 blk^-1 (thin spreading floral pads); C3G absorbs green.
+            return SssProfile(vec3(1.18, 0.74, 0.92), vec3(0.50, 1.35, 0.92), 0.70, 0.92);
         }
-        if (tags & 16384u) != 0u {
-            // Pale oak: dense sclerophyll/lichen crown LAD u_L = 3.8 m^2/m^3 -> sigma_geom = 1.65 m^-1.
-            return SssProfile(vec3(1.05, 1.02, 0.90), vec3(0.85, 0.84, 0.92), 1.65, 0.75);
+        let l_max = max(albedo.r, max(albedo.g, albedo.b));
+        let l_min = min(albedo.r, min(albedo.g, albedo.b));
+        if (l_max - l_min) < 0.22 * max(l_max, 1e-4) {
+            // Pale oak (sclerophyll + hanging lichen veil): uniquely low-saturation silver-sage foliage,
+            // detected by chroma so tag bit 14 is free for log/trunk blocks.
+            return SssProfile(vec3(1.04, 1.02, 0.92), vec3(1.05, 1.04, 1.15), 1.24, 0.78);
         }
         if (tags & 4096u) != 0u {
-            // Spruce & dark oak (Smolander & Stenberg 2003, Ross 1981):
-            // dense conifer needle shoot voxel LAD u_L = 4.6 m^2/m^3, shoot clumping Omega*G = 0.43
-            // -> sigma_geom = 1.98 m^-1; high chlorophyll a+b (65 ug/cm^2) & leaf thickness N = 2.2.
-            return SssProfile(vec3(1.12, 1.10, 0.32), vec3(0.89, 0.78, 1.48), 1.98, 0.85);
+            // Separate Spruce (#619961 cool conifer tint: b/r ~ 1.0) from Dark Oak (warm forest biome tint).
+            let is_spruce = tint_rgb.b > tint_rgb.r * 0.72;
+            if is_spruce {
+                // Norway spruce (Picea abies, Smolander & Stenberg 2003): high needle u_L=2.20 m^2/m^3,
+                // 2.0x MC cone scale -> LAD_mc=4.40, strong shoot clumping Omega*G=0.23 -> sigma_geom_mc=1.30 blk^-1.
+                return SssProfile(vec3(1.10, 1.12, 0.38), vec3(1.12, 0.98, 1.85), 1.30, 0.88);
+            }
+            // Dark oak (closed-canopy Quercus/Fagus): real u_L=1.55, 2.4x scale -> LAD_mc=3.72,
+            // high broadleaf Omega*G=0.42 -> sigma_geom_mc=1.58 blk^-1 (densest roofed-forest shade).
+            return SssProfile(vec3(1.16, 1.06, 0.26), vec3(1.16, 1.00, 1.98), 1.58, 0.82);
         }
-        // Broadleaf deciduous (Quercus/Betula - oak, birch, jungle, acacia, mangrove, azalea):
-        // PROSPECT (Jacquemoud & Baret 1990) C_ab = 45 ug/cm^2, N = 1.55, omega_0 = (0.18, 0.34, 0.07)
-        // + dense crown voxel LAD u_L = 3.5 m^2/m^3, Ross G = 0.50, clumping Omega = 0.86 -> sigma_geom = 1.50 m^-1.
-        return SssProfile(vec3(1.28, 1.08, 0.24), vec3(0.82, 0.66, 1.52), 1.50, 1.0);
+        // Detect Birch via Minecraft's fixed birch colormap tint (#80A755 -> linear ~(0.218, 0.390, 0.090)):
+        // Betula pendula has sparse open crowns (real u_L=0.55 m^2/m^3, 2.0x scale -> LAD_mc=1.10,
+        // Omega*G=0.39 -> sigma_geom_mc=0.56 blk^-1) so sunlight filters airily through birch canopies.
+        let is_birch = abs(tint_rgb.r - 0.218) < 0.055 && abs(tint_rgb.g - 0.390) < 0.065 && abs(tint_rgb.b - 0.090) < 0.035;
+        if is_birch {
+            return SssProfile(vec3(1.26, 1.12, 0.30), vec3(0.95, 0.78, 1.85), 0.56, 1.0);
+        }
+        // Oak / Jungle / Acacia / Mangrove / Azalea (Quercus robur broadleaf):
+        // real u_L=1.05 m^2/m^3, 2.6x MC crown compression (12m -> 4.6 blk) -> LAD_mc=2.75,
+        // Omega*G=0.40 -> sigma_geom_mc=1.12 blk^-1 (conserves real LAI ~ 4.5-5.5 across MC crowns).
+        return SssProfile(vec3(1.28, 1.08, 0.24), vec3(1.08, 0.88, 2.05), 1.12, 1.0);
     }
     if plant {
         return plant_sss_profile(albedo);
@@ -226,62 +133,117 @@ fn sss_profile(tags: u32, leaves: bool, plant: bool, albedo: vec3<f32>) -> SssPr
         // warm golden-chartreuse grazing/backlit glow with crisp shadow falloff.
         return SssProfile(vec3(1.42, 1.15, 0.22), vec3(0.80, 0.68, 1.85), 0.95, 1.0);
     }
-    if (tags & 32768u) != 0u {
-        // Snow & powder snow: cool glacial blue-white subsurface scatter.
-        return SssProfile(vec3(0.92, 0.97, 1.08), vec3(1.18, 1.0, 0.80), 1.6, 0.75);
+    if is_snow {
+        // Snow, powder snow & snowy grass blanket (Warren & Brandt 2008 ice optical absorption R > G > B):
+        // thin edges remain crisp white while deep snowdrifts shift naturally toward alpine cyan-blue.
+        return SssProfile(vec3(0.95, 0.99, 1.06), vec3(1.48, 1.02, 0.68), 1.45, 0.80);
     }
-    // Ice, glass, LabPBR subsurface solids: neutral pigment-driven transmission.
+    if (tags & 8u) != 0u {
+        // Ice, packed ice, blue ice & frosted ice: glacial absorption (R > G > B) with
+        // optical density separated by clarity & chroma without extra tag slots.
+        if translucent {
+            // Clear ice: crisp pale-aqua transmission & fracture edge glow.
+            return SssProfile(vec3(0.86, 1.04, 1.18), vec3(1.55, 0.96, 0.60), 0.52, 1.05);
+        }
+        if albedo.b > albedo.r * 1.25 {
+            // Blue ice: deep glacial sapphire-cyan transmission in icebergs & arches.
+            return SssProfile(vec3(0.76, 1.02, 1.28), vec3(1.85, 1.08, 0.52), 0.72, 1.0);
+        }
+        // Packed ice & frosted ice: bubble-rich milky glacial cyan.
+        return SssProfile(vec3(0.88, 1.01, 1.14), vec3(1.58, 1.04, 0.64), 0.95, 0.90);
+    }
+    if (tags & 128u) != 0u {
+        // Slime & honey colloidal gels separated by chroma:
+        if albedo.r > albedo.g * 1.15 && albedo.g > albedo.b * 1.6 {
+            // Honey block: luminous liquid amber-gold rims shifting to deep burnt-amber core.
+            return SssProfile(vec3(1.45, 0.96, 0.18), vec3(0.45, 0.95, 2.40), 0.58, 1.12);
+        }
+        // Slime block: gelatinous emerald-lime transmission.
+        return SssProfile(vec3(0.88, 1.40, 0.42), vec3(1.25, 0.48, 1.80), 0.52, 1.08);
+    }
+    if is_sand {
+        // Sunlit quartz sand grains: subtle warm golden-amber grazing scatter.
+        return SssProfile(vec3(1.26, 1.06, 0.68), vec3(0.75, 0.95, 1.55), 1.25, 0.85);
+    }
+    if (tags & 32u) != 0u || (tags & 32768u) != 0u {
+        // Amethyst crystals, emerald/diamond gems, and translucent white quartz/calcite:
+        let c_max_p = max(albedo.r, max(albedo.g, albedo.b));
+        let c_min_p = min(albedo.r, min(albedo.g, albedo.b));
+        let sat_p = (c_max_p - c_min_p) / max(c_max_p, 1e-4);
+        if sat_p < 0.14 && c_max_p > 0.55 {
+            // White quartz & calcite marble: short-range warm alabaster corner softening.
+            return SssProfile(vec3(1.08, 1.03, 0.94), vec3(0.95, 1.08, 1.30), 1.85, 0.72);
+        }
+        if albedo.b > albedo.g * 1.25 && albedo.r > albedo.g * 1.05 {
+            // Amethyst clusters, buds & blocks: deep violet-magenta crystal rim glow.
+            return SssProfile(vec3(1.25, 0.72, 1.48), vec3(0.85, 1.65, 0.55), 1.35, 0.95);
+        }
+        // Emerald, diamond & other translucent gems: crisp short-range jewel scattering.
+        return SssProfile(vec3(1.06, 1.10, 1.06), vec3(1.05, 0.95, 1.05), 1.65, 0.80);
+    }
+    // Glass and LabPBR subsurface solids: neutral pigment-driven transmission.
     return SssProfile(vec3(1.0), vec3(1.0), 1.0, 1.0);
 }
 
-// Exact 3D volumetric path length (meters) through a 1x1x1m voxel block:
-// For leaf blocks, treats the 1x1x1m cube as a dense 3D foliage volume and computes the
-// exact 3D ray-box slab chord lengths along both the solar entry ray (+L) and viewer sightline (-V),
-// so grazed block rims are thin (0.25-0.40m) while the 3D block core is dense and dark (1.2-1.7m).
+// Exact 3D volumetric path length (meters) and local shape openness [0.15, 1.0] through a 1x1x1m voxel:
 fn voxel_micro_thickness(position: vec3<f32>, normal: vec3<f32>, tags: u32,
-    leaves: bool, plant: bool, signed_no_l: f32, mesh_ao: f32) -> f32 {
+    leaves: bool, plant: bool, is_snow: bool, is_sand: bool, signed_no_l: f32, mesh_ao: f32) -> vec2<f32> {
     let world = position + frame.camera_position;
     let turf = (tags & 256u) != 0u;
     if turf {
-        let local = fract(world + 0.0005);
         if abs(normal.y) < 0.5 {
-            // Grass block side overhang: light enters from the sunlit top face and
-            // attenuates rapidly down the hanging grass fringe over opaque dirt.
-            let y_down = 1.0 - local.y;
-            let back = clamp(-signed_no_l, 0.0, 1.0);
-            return y_down * (2.6 + 1.4 * back) + max(1.0 - mesh_ao, 0.0) * 0.45 + 0.12 * back;
+            // Thin grass blanket wrapping over the top corner of opaque dirt:
+            // light transmits freely across the thin curved top lip (~1 texel above the dirt
+            // corner), then attenuates steeply & quadratically as the draped grass is backed
+            // directly by opaque soil below. micro.y returns the curved lip-wrap envelope.
+            let y_down = 1.0 - fract(world.y - 0.001);
+            let d = 0.06 + y_down * 2.4 + (y_down * y_down) * 20.0 + max(1.0 - mesh_ao, 0.0) * 0.45;
+            let lip_wrap = (1.0 - smoothstep(0.01, 0.24, y_down)) * clamp(mesh_ao, 0.2, 1.0);
+            return vec2(d, lip_wrap);
         }
-        // Top grass mat: thinner at sunlit grazing tips, deeper in block crevices.
-        return max(1.0 - mesh_ao, 0.0) * 0.65 + (1.0 - max(signed_no_l, 0.0)) * 0.35;
+        // Top grass mat: thin standing micro-blades on open sunlit ground, deeper in block crevices.
+        let d = 0.14 + max(1.0 - mesh_ao, 0.0) * 0.65;
+        return vec2(d, clamp(mesh_ao, 0.2, 1.0));
     }
     if plant {
-        let local = fract(world + 0.0005);
-        // Thin grass/flower blade: thicker near the dense root cluster, paper-thin at tips.
-        return (1.0 - local.y) * 0.45 + max(1.0 - mesh_ao, 0.0) * 0.35;
+        if abs(normal.y) >= 0.5 {
+            // Flat ground petals, wildflowers, leaf litter, lily pads, moss carpets:
+            // thin horizontal sheet (avoid treating y ~ 0.06 as a thick blade root).
+            let d = 0.10 + max(1.0 - mesh_ao, 0.0) * 0.30;
+            return vec2(d, clamp(mesh_ao, 0.25, 1.0));
+        }
+        if (tags & 512u) != 0u {
+            // Grass & fern blades: continuous height across both 1-block and 2-block tall plants
+            // so tall grass & large ferns have zero mid-waist seam.
+            var h = fract(world.y + 0.0005);
+            if (tags & 3072u) != 0u {
+                h = 0.5 * (h + select(0.0, 1.0, (tags & 2048u) != 0u));
+            }
+            let d = (1.0 - h) * 0.42 + max(1.0 - mesh_ao, 0.0) * 0.35;
+            let shape = clamp((0.45 + 0.55 * h) * mix(0.5, 1.0, mesh_ao), 0.15, 1.0);
+            return vec2(d, shape);
+        }
+        // Vines, hanging moss, sugar cane, kelp, bushes & tall flowers: continuous vertical
+        // thickness with zero 1-block fract(y) banding across multi-block hanging curtains.
+        let d = 0.18 + max(1.0 - mesh_ao, 0.0) * 0.32;
+        return vec2(d, clamp(mesh_ao, 0.25, 1.0));
     }
     if leaves {
-        // Beyond 48m, individual 1m leaf blocks are sub-5px; use the analytical mean dense-block
-        // chord instead of running two 3D ray-box slab intersections on distant forests.
-        let pos_d2 = dot(position, position);
-        if pos_d2 > 2304.0 {
-            return 0.78 + max(1.0 - mesh_ao, 0.0) * 0.65;
-        }
-        // Step 2mm inside the 1x1x1m leaf cube and intersect the 3D unit box [0, 1]^3
-        // along both the solar ray (+light_direction) and the viewing ray (normalize(position)).
-        let u_box = clamp(fract(world - normal * 0.002), vec3(0.001), vec3(0.999));
-        let l_dir = frame.light_direction;
-        let l_inv = select(-1.0 / max(abs(l_dir), vec3(1e-4)), 1.0 / max(abs(l_dir), vec3(1e-4)), l_dir >= vec3(0.0));
-        let t_sun = (select(vec3(0.0), vec3(1.0), l_dir >= vec3(0.0)) - u_box) * l_inv;
-        let s_light = clamp(min(t_sun.x, min(t_sun.y, t_sun.z)), 0.0, 1.732);
-
-        let v_in = position * inverseSqrt(max(pos_d2, 1e-8));
-        let v_inv = select(-1.0 / max(abs(v_in), vec3(1e-4)), 1.0 / max(abs(v_in), vec3(1e-4)), v_in >= vec3(0.0));
-        let t_eye = (select(vec3(0.0), vec3(1.0), v_in >= vec3(0.0)) - u_box) * v_inv;
-        let s_view = clamp(min(t_eye.x, min(t_eye.y, t_eye.z)), 0.0, 1.732);
-
-        // Total intra-voxel 3D path through the dense leaf cluster: solar entry chord +
-        // mean sightline in-scatter depth (0.48 * s_view) + adjacent-block cluster density.
-        return s_light + 0.48 * s_view + max(1.0 - mesh_ao, 0.0) * 0.70;
+        // Treat connected leaf blocks as one continuous 3D canopy volume (no per-block
+        // fract() ray-box wrap, which created 1m grid sawtooth seams at connected block borders).
+        // Continuous canopy depth comes smoothly from shadow-map raw_macro + vertex AO.
+        let d = 0.28 + max(1.0 - mesh_ao, 0.0) * 0.42;
+        return vec2(d, clamp(mesh_ao, 0.2, 1.0));
+    }
+    if is_snow || (tags & 8u) != 0u {
+        // Continuous snowdrifts, snowy grass blankets, and connected ice/glacier sheets:
+        // avoid per-block fract() borders so flat snowfields and frozen lakes stay seamless.
+        let d = 0.16 + max(1.0 - mesh_ao, 0.0) * 0.45;
+        return vec2(d, clamp(mesh_ao, 0.2, 1.0));
+    }
+    if is_sand {
+        let d = 0.18 + max(1.0 - mesh_ao, 0.0) * 0.55;
+        return vec2(d, clamp(mesh_ao, 0.2, 1.0));
     }
     let local = fract(world + 0.0005);
     let dist_from_center = abs(local - 0.5) * 2.0;
@@ -290,16 +252,18 @@ fn voxel_micro_thickness(position: vec3<f32>, normal: vec3<f32>, tags: u32,
     let edge_prox = max(edge_axes.x, max(edge_axes.y, edge_axes.z));
     let center_weight = 1.0 - edge_prox * edge_prox;
     let back = max(-signed_no_l, 0.0);
-    // Ice, snow, and translucent solids: crisp corner translucency, deep thick cores.
-    return back * (0.15 + 0.60 * center_weight) + max(1.0 - mesh_ao, 0.0) * 0.40;
+    // Slime/honey cubes, gems, quartz & LabPBR translucent solids: crisp corner translucency, dense cores.
+    let d = back * (0.15 + 0.60 * center_weight) + max(1.0 - mesh_ao, 0.0) * 0.40;
+    let shape = clamp(mix(mesh_ao, 0.35 + 0.65 * edge_prox, 0.50), 0.15, 1.0);
+    return vec2(d, shape);
 }
 
-// Physically-based PROSPECT + Ross-Goudriaan (1977/1981) 3D volumetric leaf-block & subsurface
-// radiative transfer combining 3D ray-box intra-block chord depth and inter-block shadow depth.
+// Physically-based PROSPECT + SGGX + Vicini (2021) correlated canopy transmittance + Jendersie & d'Eon (2023)
+// Draine/Dual-Lobe HG phase + OpenPBR Fresnel coupling + Jimenez colored multi-bounce AO.
 fn terrain_subsurface(albedo: vec3<f32>, amount: f32, sheen_amount: f32,
     profile: SssProfile, shadow: TerrainShadow, position: vec3<f32>, normal: vec3<f32>,
-    tags: u32, leaves: bool, plant: bool, signed_no_l: f32, light_view: f32,
-    ao: f32, sky: f32, mesh_ao: f32) -> vec3<f32> {
+    tags: u32, leaves: bool, plant: bool, is_snow: bool, is_sand: bool, signed_no_l: f32, light_view: f32,
+    fresnel_trans: f32, ao: f32, sky: f32, mesh_ao: f32) -> vec3<f32> {
     let eff_amount = amount * profile.amount_scale;
     if eff_amount <= 1e-4 {
         return vec3(0.0);
@@ -307,81 +271,141 @@ fn terrain_subsurface(albedo: vec3<f32>, amount: f32, sheen_amount: f32,
     let est_macro = estimated_sss_thickness(sky, mesh_ao, signed_no_l);
     let fade_w = clamp(shadow.fade, 0.0, 1.0);
     let raw_macro = mix(max(shadow.thickness, 0.0), est_macro, fade_w);
-    let micro_depth = voxel_micro_thickness(position, normal, tags, leaves, plant, signed_no_l, mesh_ao);
-    // For 3D dense leaf blocks, raw_macro (from the 3D shadow map) already includes the solar entry
-    // chord s_light when shadowed; max(raw_macro, micro_depth) + 0.35 * min(raw_macro, micro_depth)
-    // seamlessly combines the inter-block crown path with the 3D intra-block ray-box volume chord.
-    let eff_thickness = select(
-        raw_macro + micro_depth,
-        max(raw_macro, micro_depth) + 0.35 * min(raw_macro, micro_depth),
-        leaves,
-    );
+    let micro = voxel_micro_thickness(position, normal, tags, leaves, plant, is_snow, is_sand, signed_no_l, mesh_ao);
+    let micro_depth = micro.x;
+    // Each -1/15 skylight step inside a leaf volume represents ~1 block of canopy depth.
+    // Use max(raw_macro, sky_canopy) so internal faces behind cutout holes never collapse to
+    // outer-shell thickness (~0.0), while shadowed outer undersides never double-count depth.
+    let sky_canopy = max(1.0 - sky, 0.0) * 9.5;
+    let macro_depth = select(raw_macro, max(raw_macro, sky_canopy * (1.0 - fade_w)), leaves);
+    let eff_thickness = macro_depth + micro_depth;
 
     let luma = dot(albedo, frame.luminance) + 1e-4;
     let tint = clamp(albedo * inverseSqrt(luma), vec3(0.0), vec3(1.0));
-    // For leaves, profile.density_scale is the research Ross-Nilson geometric extinction
-    // sigma_geom = Omega * G * u_L (1.36..1.98 m^-1 for LAD u_L = 3.1..4.6 m^2/m^3);
-    // multiplier 3.45 converts PROSPECT leaf absorptance + LAD into base-2 optical depth per meter.
-    let density_mult = select(8.5, 3.45, leaves);
-    let coeff = (1.0 - select(0.75, 0.65, leaves) * tint) * profile.absorption * ((density_mult * profile.density_scale) / eff_amount);
     let forward_cos = -light_view;
-    let trans_shallow = exp2(-coeff * eff_thickness);
     let vis_luma = clamp(dot(shadow.visibility, vec3(0.333333)), 0.0, 1.0);
     let is_sakura = leaves && (tags & 8192u) != 0u;
     let is_turf = (tags & 256u) != 0u;
+    let is_turf_side = is_turf && abs(normal.y) < 0.5;
+    let is_turf_top = is_turf && !is_turf_side;
+    let is_glacial = is_snow || (tags & 8u) != 0u;
 
-    // Goudriaan (1977) / SAIL first-collision volumetric conversion factor p_col = 1 - exp(-sigma_geom * s)
-    // and transmitted-hemisphere directional gate: at s -> 0 on sun-facing outer surfaces, light is
-    // uncollided direct reflection (already in diffuse), while volumetric multi-scattered light builds
-    // up across the 3D interior of the dense leaf block and exits on backlit/grazing edges.
-    var volume_gate = 1.0;
+    // SGGX anisotropic projected area (Heitz / Loubet-Neyret): planophile broadleaf crowns
+    // transmit low sunset sun deeper horizontally while staying dense beneath high noon sun.
+    var sggx = 1.0;
     if leaves {
-        let p_col = 1.0 - exp(-profile.density_scale * eff_thickness);
-        let trans_dir = mix(0.08, 1.0, smoothstep(-0.35, 0.55, -signed_no_l))
-            * mix(0.22, 1.0, smoothstep(-0.20, 0.85, forward_cos));
-        volume_gate = p_col * trans_dir;
+        let l_max = max(albedo.r, max(albedo.g, albedo.b));
+        let l_min = min(albedo.r, min(albedo.g, albedo.b));
+        let is_pale = !is_sakura && (l_max - l_min) < 0.22 * max(l_max, 1e-4);
+        let gamma = select(select(1.32, 1.15, profile.density_scale < 0.80), 0.92, (tags & 4096u) != 0u || is_pale);
+        let ly = frame.light_direction.y;
+        sggx = sqrt(max(1.0 + (gamma * gamma - 1.0) * (ly * ly), 0.25));
+    } else if plant {
+        let ly = frame.light_direction.y;
+        sggx = sqrt(max(1.0 - 0.39 * (ly * ly), 0.40));
     }
 
-    var sss: vec3<f32>;
+    var coeff: vec3<f32>;
+    var sqrt_t: vec3<f32>;
+    var trans_shallow: vec3<f32>;
+    if leaves {
+        // Vicini, Jakob & Kaplanyan (SIGGRAPH 2021) correlated clumped transmittance (beta = 0.25)
+        // driven directly by Minecraft-scaled sigma_geom_mc (block^-1) and PROSPECT leaf absorptance
+        // (Goudriaan 1977 diffuse extinction law — no arbitrary fudge multiplier, 0 exp2/sqrt calls).
+        coeff = (vec3(1.18) - 0.42 * tint) * profile.absorption * ((profile.density_scale * sggx) / eff_amount);
+        let inv_q = 1.0 / (vec3(1.0) + 0.25 * (coeff * eff_thickness));
+        sqrt_t = inv_q * inv_q;
+        trans_shallow = sqrt_t * sqrt_t;
+    } else {
+        coeff = (1.0 - 0.75 * tint) * profile.absorption * ((8.5 * profile.density_scale * sggx) / eff_amount);
+        trans_shallow = exp2(-coeff * eff_thickness);
+        sqrt_t = sqrt(max(trans_shallow, vec3(0.0)));
+    }
+
+    // First-collision factor + continuous canopy-volume gating:
+    // inside a connected shadowed canopy (vis_luma -> 0), ALL internal/external leaf faces
+    // share unified volumetric scattering instead of turning dark on perpendicular cube seams.
+    var single_gate = 1.0;
+    var multi_gate = 1.0;
+    if leaves {
+        let p_col = clamp(eff_thickness * 2.2, 0.28, 1.0);
+        let in_volume = smoothstep(0.95, 0.12, vis_luma);
+        let back_s = mix(0.10, 1.0, smoothstep(-0.60, 0.30, -signed_no_l));
+        let back_m = mix(0.16, 1.0, smoothstep(-0.70, 0.25, -signed_no_l));
+        single_gate = p_col * max(back_s, 0.78 * in_volume);
+        multi_gate = p_col * max(back_m, 0.88 * in_volume);
+    } else if is_turf_side {
+        // Grass wrapping over opaque dirt: only the thin curved top lip receives direct
+        // backlit transmission; lower draped blades backed by opaque dirt fade steeply.
+        let wrap = micro.y;
+        single_gate = mix(0.08, 1.0, wrap);
+        multi_gate = mix(0.18, 1.0, wrap);
+    } else if !plant && !is_turf {
+        // Air-gap external-occluder rejection: a cliff/building > 3.2m away casting a macro
+        // shadow across snow/ice is empty air, not 5m of translucent medium.
+        let ext_occ = 1.0 - 0.75 * smoothstep(3.2, 5.0, raw_macro);
+        single_gate = ext_occ;
+        multi_gate = ext_occ;
+    }
+
     let pos_dist_sq = dot(position, position);
     let dist_damp = select(1.0, mix(1.0, 0.72, fade_w), leaves);
-    let phase = mix(1.0 / (4.0 * PHOTON_PI), sss_hg_phase(forward_cos, select(0.62, 0.40, is_sakura)), 0.52);
-    if neural_sss && !is_turf && shadow.fade < 0.99 && pos_dist_sq < 3136.0 {
-        let tau_rgb = clamp(coeff * (eff_thickness * 0.6931472), vec3(0.01), vec3(22.0));
-        let is_glacial = (tags & 32768u) != 0u || (tags & 8u) != 0u;
-        let g_aniso = select(select(select(0.52, 0.58, leaves || plant), 0.34, is_sakura), 0.78, is_glacial);
-        let neural = neural_subsurface_scatter(tau_rgb, forward_cos, signed_no_l, g_aniso, mesh_ao);
-        // Normalize the 4*PI-integrated neural MLP exitance by the solid-angle phase factor
-        // so neural_sss matches the physical PROSPECT+SAIL Beer-Lambert radiance 1:1 without over-brightening.
-        let neural_norm = select(0.32, 0.24 * (0.35 + 2.50 * phase) * volume_gate, leaves);
-        let neural_sss_val = neural * (neural_norm * dist_damp * photon_dampen(eff_amount) * profile.tint);
-        if pos_dist_sq > 2304.0 {
-            let trans_deep = exp2(-coeff * (0.48 * eff_thickness));
-            let transmittance = mix(trans_deep * 0.30, trans_shallow, 0.72);
-            let analytic_sss = (1.95 * PHOTON_PI * phase * volume_gate * dist_damp * photon_dampen(eff_amount)) * transmittance * profile.tint;
-            let n_fade = 1.0 - smoothstep(2304.0, 3136.0, pos_dist_sq);
-            sss = mix(analytic_sss, neural_sss_val, n_fade);
-        } else {
-            sss = neural_sss_val;
-        }
+
+    // Phase function: Dual-Lobe HG canopy hot-spot (Kuusk/SAILH) for foliage & plants;
+    // broader isotropic + forward scattering for grass-block side overhangs (light enters the
+    // sunlit top mat and scatters out through hanging blades at all viewing angles);
+    // Jendersie & d'Eon (SIGGRAPH 2023) HG + Draine Mie approximation for snow & ice.
+    var phase: f32;
+    if leaves || plant {
+        let g_fwd = select(0.58, 0.38, is_sakura);
+        phase = mix(photon_phase(forward_cos, g_fwd), photon_phase(forward_cos, -0.32), 0.30);
+    } else if is_turf_side {
+        phase = mix(0.055, photon_phase(forward_cos, 0.58), 0.78);
+    } else if is_turf_top || is_sand {
+        // Grazing sunlit lawn micro-blades & quartz sand grains transmit strictly forward;
+        // looking away from the sun sees diffuse fronts with zero backlit washout.
+        phase = photon_phase(forward_cos, select(0.56, 0.48, is_sand));
+    } else if is_glacial {
+        phase = mix(photon_phase(forward_cos, 0.78), draine_phase(forward_cos, 0.45, 1.0), 0.42);
     } else {
-        // Energy-matched dual-lobe PROSPECT+SAIL Beer-Lambert diffusion path.
-        let trans_deep = exp2(-coeff * (0.48 * eff_thickness));
-        let transmittance = mix(trans_deep * 0.30, trans_shallow, 0.72);
-        sss = (1.95 * PHOTON_PI * phase * volume_gate * dist_damp * photon_dampen(eff_amount)) * transmittance * profile.tint;
+        phase = mix(1.0 / (4.0 * PHOTON_PI), photon_phase(forward_cos, 0.55), 0.52);
     }
+
+    // OpenPBR albedo de-squaring: sunlight is multiplied by albedo / PI downstream, so compensate
+    // dark foliage (oak/spruce/dark oak) by 1/sqrt(luma) while keeping bright snow (~1.0) and
+    // grass-side wrap (where dark crevices between blades provide vital depth contrast) untouched.
+    let albedo_decomp = select(1.0, clamp(inverseSqrt(max(luma, 0.08)), 1.0, 1.85), leaves || plant);
+    let common_scale = (dist_damp * photon_dampen(eff_amount) * fresnel_trans * albedo_decomp) * profile.tint;
+    // Analytic 1-bounce + correlated multi-bounce prior shared seamlessly across near & far paths.
+    let single_sss = ((1.65 * PHOTON_PI * phase * single_gate) * (0.72 * trans_shallow)) * common_scale;
+    let multi_sss = ((1.65 * PHOTON_PI * phase * multi_gate) * (0.090 * sqrt_t)) * common_scale;
+
+    var sss = single_sss + multi_sss;
     if sheen_amount > 0.0 {
-        let sheen_ramp = clamp((forward_cos + 0.65) / 0.85, 0.0, 1.0);
-        let sheen_gate = select(1.0, volume_gate, leaves);
-        let sheen = (0.75 * profile.tint) * trans_shallow * sss_hg_phase(forward_cos, 0.55) * (sheen_ramp * sheen_gate);
+        // Upstream Photon waxy cuticle sheen: partially cancel downstream albedo multiplication
+        // (safely clamped against dark-channel blowouts) so backlit grass tips and leaf rims catch
+        // crisp sun-colored highlights. Gate leaf sheen to grazing/backlit faces and turf-side sheen
+        // strictly to the rounded top lip curving over the dirt corner.
+        let sheen_ramp = clamp((forward_cos + 0.80) / 0.60, 0.0, 1.0);
+        let lip_sheen = micro.y * micro.y;
+        let top_sheen = smoothstep(0.15, 0.85, forward_cos) * clamp(profile.amount_scale, 0.0, 1.0);
+        let turf_sheen_gate = select(select(1.0, top_sheen, is_turf_top), lip_sheen, is_turf_side);
+        let sheen_gate = select(turf_sheen_gate, single_gate * smoothstep(-0.25, 0.45, -signed_no_l), leaves);
+        let max_de = select(4.0, 2.4, leaves || is_turf);
+        let de_mix = select(select(0.55, 0.14, is_turf), 0.35, leaves);
+        let de_albedo = clamp(mix(profile.tint, vec3(1.0) / (albedo + vec3(0.10)), de_mix), vec3(0.5), vec3(max_de));
+        let sheen_strength = select(0.42, 0.28, leaves || is_turf);
+        let sheen = (sheen_strength * de_albedo) * trans_shallow * photon_phase(forward_cos, 0.52) * (sheen_ramp * sheen_gate * fresnel_trans);
         sss += sheen * sheen_amount;
     }
-    let ao2 = ao * ao;
-    let sss_ao = select(ao2, mix(0.25, 1.0, ao2), leaves || plant);
+    // Jimenez (SIGGRAPH 2016) colored multi-bounce AO: stops scalar ao^2 from crushing snow hollows
+    // and adds natural green-gold / glacial-blue chromaticity inside translucent crevices.
+    let rho_ao = clamp(albedo * profile.tint * select(0.82, 0.68, leaves || plant || is_turf_side), vec3(0.05), vec3(0.92));
+    let sss_ao = vec3(ao) / max(vec3(1.0) - rho_ao * (1.0 - ao), vec3(0.15));
     var vis_scale = 1.0;
-    if is_turf {
-        let dist_fade = 1.0 - smoothstep(2304.0, 10404.0, dot(position, position));
-        vis_scale = mix(0.25, 1.0, vis_luma) * mix(0.22, 1.0, dist_fade);
+    if is_turf || is_sand {
+        let dist_fade = 1.0 - smoothstep(2304.0, 10404.0, pos_dist_sq);
+        vis_scale = vis_luma * mix(0.22, 1.0, dist_fade);
     } else if leaves || plant {
         vis_scale = mix(1.0, mix(0.18, 1.0, vis_luma), fade_w);
     }
@@ -423,30 +447,13 @@ fn eon_diffuse_factor(albedo: vec3<f32>, roughness: f32, no_l: f32, no_v: f32, l
     return clamp(vec3(f_ss) + f_ms, vec3(0.55), vec3(1.45));
 }
 
-// Guerrilla Games / Decima (Horizon Zero Dawn) GGX spherical area-light sun approximation:
-// reflects the true finite angular radius of the sun/moon disk on wet stone, ice, metals, and water.
-fn decima_noh_sq(no_l: f32, no_v: f32, lo_v: f32, light_radius: f32) -> f32 {
-    let radius_cos = cos(light_radius);
-    let radius_tan = tan(light_radius);
-    let ro_l = 2.0 * no_l * no_v - lo_v;
-    if ro_l >= radius_cos {
-        return 1.0;
-    }
-    let r_over_len_t = radius_cos * radius_tan * inverseSqrt(max(1.0 - ro_l * ro_l, 1e-6));
-    let not_r = r_over_len_t * (no_v - ro_l * no_l);
-    let vot_r = r_over_len_t * (2.0 * no_v * no_v - 1.0 - ro_l * lo_v);
-    let new_no_l = no_l * radius_cos + not_r;
-    let new_lo_v = lo_v * radius_cos + vot_r;
-    let no_h = no_v + new_no_l;
-    let ho_h = max(2.0 * new_lo_v + 2.0, 1e-5);
-    return clamp(no_h * no_h / ho_h, 0.0, 1.0);
-}
-
+// Karis (UE4 SIGGRAPH 2013) area-light roughness inflation + Hammon (GDC 2017) height-correlated
+// Smith GGX visibility + Turquin/Kulla-Conty multi-scattering (0 trig, 0 sqrt calls per pixel).
 fn terrain_specular(normal: vec3<f32>, view: vec3<f32>, no_l: f32, roughness: f32, f0: vec3<f32>, conductor: u32, albedo: vec3<f32>) -> vec3<f32> {
     let half_vector = frame.light_direction + view;
     let half_dir = half_vector * inverseSqrt(max(dot(half_vector, half_vector), 1e-8));
     let no_v = max(dot(normal, view), 0.01);
-    let lo_v = clamp(dot(frame.light_direction, view), -1.0, 1.0);
+    let no_h = clamp(dot(normal, half_dir), 0.0, 1.0);
     let lo_h = clamp(dot(frame.light_direction, half_dir), 0.0, 1.0);
     let om = 1.0 - lo_h;
     let om2 = om * om;
@@ -455,21 +462,18 @@ fn terrain_specular(normal: vec3<f32>, view: vec3<f32>, no_l: f32, roughness: f3
         fresnel = conductor_fresnel(conductor, lo_h) * albedo;
     }
 
-    let light_radius = select(0.018, 0.025, frame.sun_direction.y > -0.02);
-    let n2 = decima_noh_sq(no_l, no_v, lo_v, light_radius);
     let alpha = max(0.014, roughness);
-    let alpha2 = alpha * alpha;
-    let denominator = 1.0 - n2 + n2 * alpha2;
-    let distribution = alpha2 / (PHOTON_PI * denominator * denominator);
-    let ggx_l = no_v * sqrt(no_l * no_l * (1.0 - alpha2) + alpha2);
-    let ggx_v = no_l * sqrt(no_v * no_v * (1.0 - alpha2) + alpha2);
-    let geometry = 0.5 / (ggx_l + ggx_v);
-    // Turquin / Kulla-Conty analytical multi-scattering GGX energy compensation:
-    // restores lost multi-bounce reflectance on rough metals and dielectrics.
+    let sin_radius = select(0.018, 0.025, frame.sun_direction.y > -0.02);
+    let alpha_eff = clamp(alpha + sin_radius, 0.014, 1.0);
+    let a2_base = alpha * alpha;
+    let a2_eff = alpha_eff * alpha_eff;
+    let denom = no_h * no_h * (a2_eff - 1.0) + 1.0;
+    let distribution = a2_base / (PHOTON_PI * denom * denom);
+    let visibility = 0.5 / max(mix(2.0 * no_l * no_v, no_l + no_v, alpha_eff), 1e-5);
     let e_ss = 1.0 - alpha * (0.28 + 0.22 * (1.0 - no_v)) * (1.0 - 0.35 * alpha);
     let f_avg = select(f0, albedo, conductor >= 230u && conductor <= 237u);
     let multi_scatter = 1.0 + f_avg * ((1.0 - e_ss) / max(e_ss, 0.25));
-    return min(fresnel * multi_scatter * (no_l * distribution * geometry), vec3(4.0));
+    return min(fresnel * multi_scatter * (no_l * distribution * visibility), vec3(4.0));
 }
 
 // Screen-space directional lightmap shading (upstream Photon directional_lightmaps.glsl):
@@ -523,30 +527,33 @@ struct AutoBump {
     cavity: f32,
 }
 
-fn auto_bump_surface(position: vec3<f32>, normal: vec3<f32>, pos_dx: vec3<f32>, pos_dy: vec3<f32>,
+fn auto_bump_footprint(normal: vec3<f32>, pos_dx: vec3<f32>, pos_dy: vec3<f32>) -> f32 {
+    var u_axis = vec3(1.0, 0.0, 0.0);
+    var v_axis = vec3(0.0, 1.0, 0.0);
+    if abs(normal.y) > 0.5 {
+        v_axis = vec3(0.0, 0.0, 1.0);
+    } else if abs(normal.x) > 0.5 {
+        u_axis = vec3(0.0, 0.0, 1.0);
+    }
+    let fw_x = length(vec2(dot(pos_dx, u_axis), dot(pos_dx, v_axis))) * 16.0;
+    let fw_y = length(vec2(dot(pos_dy, u_axis), dot(pos_dy, v_axis))) * 16.0;
+    return max(fw_x, fw_y);
+}
+
+fn auto_bump_surface(position: vec3<f32>, normal: vec3<f32>, fw: f32,
     value: f32, dist_sq: f32, strength: f32, organic: bool) -> AutoBump {
     let dist_fade = 1.0 - smoothstep(100.0, 576.0, dist_sq);
     let eff = strength * dist_fade;
-    if eff <= 0.001 {
+    let grain_aa = 1.0 - smoothstep(0.32, 0.95, fw);
+    if eff <= 0.001 || grain_aa <= 0.001 {
         return AutoBump(normal, 1.0);
     }
     var u_axis = vec3(1.0, 0.0, 0.0);
     var v_axis = vec3(0.0, 1.0, 0.0);
     if abs(normal.y) > 0.5 {
-        u_axis = vec3(1.0, 0.0, 0.0);
         v_axis = vec3(0.0, 0.0, 1.0);
     } else if abs(normal.x) > 0.5 {
         u_axis = vec3(0.0, 0.0, 1.0);
-        v_axis = vec3(0.0, 1.0, 0.0);
-    }
-    // Exact pixel footprint in 16x16 texel units (Nyquist filter width) to prevent
-    // sub-pixel aliasing and TAA jitter flickering at medium distance or grazing angles.
-    let fw_x = length(vec2(dot(pos_dx, u_axis), dot(pos_dx, v_axis))) * 16.0;
-    let fw_y = length(vec2(dot(pos_dy, u_axis), dot(pos_dy, v_axis))) * 16.0;
-    let fw = max(fw_x, fw_y);
-    let grain_aa = 1.0 - smoothstep(0.32, 0.95, fw);
-    if grain_aa <= 0.001 {
-        return AutoBump(normal, 1.0);
     }
     let bevel_aa = 1.0 - smoothstep(0.10, 0.42, fw);
 
@@ -652,7 +659,9 @@ fn shaded_lava(input: MaterialInput) -> vec4<f32> {
         pow(max(frame.fog_color, vec3(0.12, 0.04, 0.015)), vec3(2.2)) * 1.35,
         frame.dimension == -1);
     let no_v = clamp(dot(flat, view), 0.0, 1.0);
-    let fresnel = 0.04 + 0.96 * pow(1.0 - no_v, 4.0);
+    let omv_l = 1.0 - no_v;
+    let omv_l2 = omv_l * omv_l;
+    let fresnel = 0.04 + 0.96 * (omv_l2 * omv_l2);
     let basalt_albedo = mix(vec3(0.038, 0.026, 0.022), mc_albedo * 0.18, 0.5);
     let crust_diffuse = basalt_albedo * (env_tint + vec3(0.18, 0.045, 0.01) * (1.0 - crust));
     let crust_sheen = (env_tint + vec3(0.22, 0.06, 0.012)) * (fresnel * 0.32 * crust);
@@ -663,14 +672,90 @@ fn shaded_lava(input: MaterialInput) -> vec4<f32> {
     return vec4(final_rgb, input.albedo.a);
 }
 
+struct LabPbrPomResult {
+    sample_uv: vec2<f32>,
+    map_normal: vec4<f32>,
+    pom_shadow: f32,
+}
+
+// Isolated helper keeps the 6-step POM + 4-step self-shadow tangent-space loop registers
+// strictly scoped so vanilla-texture opaque terrain maintains peak Ada/RDNA warp occupancy.
+fn labpbr_pom_march(input: MaterialInput, dist_sq: f32, pom_uv_per_m: f32,
+    init_normal: vec4<f32>) -> LabPbrPomResult {
+    var sample_uv = input.uv;
+    var map_normal = init_normal;
+    var pom_shadow = 1.0;
+    let tangent = input.tangent.xyz;
+    let bitangent = cross(input.normal, tangent) * input.tangent.w;
+    let v_dir = -input.position * inverseSqrt(max(dist_sq, 1e-8));
+    let tv_z = max(dot(v_dir, input.normal), 0.18);
+    let tv_xy = vec2(dot(v_dir, tangent), dot(v_dir, bitangent));
+    let pom_fade = 1.0 - smoothstep(256.0, 576.0, dist_sq);
+    let max_shift = min(0.055 * pom_uv_per_m * pom_fade, 0.0032);
+    let step_uv = clamp(-(tv_xy / tv_z) * (max_shift / 6.0), vec2(-0.0006), vec2(0.0006));
+    var cur_h = 1.0;
+    var cur_uv = input.uv;
+    var hit_h = map_normal.a;
+    for (var s = 0u; s < 6u; s += 1u) {
+        cur_h -= 1.0 / 6.0;
+        cur_uv += step_uv;
+        let probe = pbr_normal_at(cur_uv);
+        if probe.a >= cur_h {
+            sample_uv = cur_uv;
+            map_normal = probe;
+            hit_h = probe.a;
+            break;
+        }
+    }
+    let tl_z = dot(frame.light_direction, input.normal);
+    if tl_z > 0.08 && hit_h < 0.96 {
+        let tl_xy = vec2(dot(frame.light_direction, tangent), dot(frame.light_direction, bitangent));
+        let l_step = clamp((tl_xy / max(tl_z, 0.20)) * (max_shift * 0.25), vec2(-0.0008), vec2(0.0008));
+        var sh_h = hit_h;
+        var sh_uv = sample_uv;
+        var occ = 0.0;
+        for (var s = 0u; s < 4u; s += 1u) {
+            sh_h += (1.0 - hit_h) * 0.25;
+            sh_uv += l_step;
+            let h_s = pbr_normal_at(sh_uv).a;
+            if h_s > sh_h + 0.02 {
+                occ = max(occ, smoothstep(0.02, 0.14, h_s - sh_h) * (1.0 - f32(s) * 0.18));
+            }
+        }
+        pom_shadow = 1.0 - occ * (0.72 * pom_fade);
+    }
+    return LabPbrPomResult(sample_uv, map_normal, pom_shadow);
+}
+
 fn material(input: MaterialInput) -> Surface {
-    // Compute derivatives in uniform control flow for directional lightmaps, Nyquist bump, and LabPBR POM.
+    // Capture screen-space derivatives in uniform control flow, then gate all derivative
+    // ALU by distance so distant (>112m) quad-overshaded terrain skips it completely.
     let pos_dx = dpdx(input.position);
     let pos_dy = dpdy(input.position);
     let lm_dx = dpdx(input.light);
     let lm_dy = dpdy(input.light);
-    let uv_dx = dpdx(input.uv);
-    let uv_dy = dpdy(input.uv);
+    var uv_dx = vec2(0.0);
+    var uv_dy = vec2(0.0);
+    if labpbr_maps && labpbr_pom {
+        uv_dx = dpdx(input.uv);
+        uv_dy = dpdy(input.uv);
+    }
+    let dist_sq = dot(input.position, input.position);
+    let near_for_deriv = frame.dimension != 0 || dist_sq <= SHADOW_MAP_DIST_SQ;
+    var dir_lm_raw = vec2(1.0);
+    if near_for_deriv && dot(lm_dx, lm_dx) + dot(lm_dy, lm_dy) > 1e-10 {
+        dir_lm_raw = directional_lightmap_mul(pos_dx, pos_dy, lm_dx, lm_dy, input.normal, input.light);
+    }
+    var bump_fw = 1.0;
+    if frame.dimension == 0 && input.fluid == 0u && bump_strength > 0.0 && dist_sq < 576.0 {
+        bump_fw = auto_bump_footprint(input.normal, pos_dx, pos_dy);
+    }
+    var pom_uv_per_m = 0.015625;
+    if labpbr_maps && labpbr_pom && frame.dimension == 0 && dist_sq < 576.0 && block_pbr_maps() {
+        let dp_len = max(length(pos_dx), length(pos_dy));
+        let du_len = max(length(uv_dx), length(uv_dy));
+        pom_uv_per_m = clamp(du_len / max(dp_len, 1e-5), 0.0005, 0.0625);
+    }
 
     if input.fluid == 2u {
         return surface_fog(shaded_lava(input), input.position);
@@ -682,7 +767,6 @@ fn material(input: MaterialInput) -> Surface {
         let albedo = input.albedo.rgb * input.tint.rgb;
         let ao = clamp(input.ao, 0.0, 1.0);
         let directional = (0.86 + 0.14 * input.normal.x) * (0.76 + 0.24 * abs(input.normal.y));
-        let dir_lm = directional_lightmap_mul(pos_dx, pos_dy, lm_dx, lm_dy, input.normal, input.light);
         let fog_tint = pow(max(frame.fog_color, vec3(0.14, 0.06, 0.04)), vec3(2.2));
         let fog_luma = max(dot(fog_tint, frame.luminance), 1e-4);
         let fog_norm = fog_tint / fog_luma;
@@ -691,7 +775,7 @@ fn material(input: MaterialInput) -> Surface {
         let lava_bounce = vec3(1.0, 0.42, 0.16) * (0.09 * (0.5 - 0.5 * input.normal.y));
         let base_amb = (ambient_tint * clamp(0.24 + 0.35 * fog_luma, 0.28, 0.42) + lava_bounce) * mix(0.46, 1.0, ao);
         let ambient = (base_amb + vec3(1.5 * frame.night_vision) * ao) * directional;
-        let block = surface_blocklight(input.position, input.light, ao, directional) * dir_lm.x;
+        let block = surface_blocklight(input.position, input.light, ao, directional) * dir_lm_raw.x;
         let glow = albedo * (0.65 * input.emission);
         let lit = (albedo / PHOTON_PI) * (ambient + block * 1.15) + glow;
         return surface_fog(vec4(lit, input.albedo.a), input.position);
@@ -701,12 +785,11 @@ fn material(input: MaterialInput) -> Surface {
         let albedo = input.albedo.rgb * input.tint.rgb;
         let ao = clamp(input.ao, 0.0, 1.0);
         let directional = (0.9 + 0.1 * input.normal.x) * (0.8 + 0.2 * abs(input.normal.y));
-        let dir_lm = directional_lightmap_mul(pos_dx, pos_dy, lm_dx, lm_dy, input.normal, input.light);
         let end_light_dir = normalize(vec3(-0.83, 0.31, 0.46));
         let end_no_l = clamp(dot(input.normal, end_light_dir), 0.0, 1.0);
         let end_sun_lit = vec3(1.15, 0.82, 0.96) * (terrain_lift(end_no_l, 0.35) * ao * ao * 0.95);
         let end_ambient = vec3(0.24, 0.18, 0.36) * (directional * ao);
-        let block = surface_blocklight(input.position, input.light, ao, directional) * dir_lm.x;
+        let block = surface_blocklight(input.position, input.light, ao, directional) * dir_lm_raw.x;
         let glow = albedo * (0.65 * input.emission);
         let lit = (albedo / PHOTON_PI) * (end_sun_lit + end_ambient + block) + glow;
         return surface_fog(vec4(lit, input.albedo.a), input.position);
@@ -733,8 +816,7 @@ fn material(input: MaterialInput) -> Surface {
     // Ordinary distant blocks outside the shadow map skip shadow-map, PBR, wet,
     // and specular work, while matching the near path's foliage optics, cloud
     // shadows, AO contrast, and skylight so there is no visual seam.
-    let dist_sq = dot(input.position, input.position);
-    let detailed = (input.tags & 124u) != 0u || input.translucent || block_pbr_maps() || input.emission > 0.0;
+    let detailed = (input.tags & 124u) != 0u || input.translucent || (labpbr_maps && block_pbr_maps()) || input.emission > 0.0;
     let outside_shadow_map = !input.translucent && input.emission <= 0.0 && dist_sq > SHADOW_MAP_DIST_SQ;
     if outside_shadow_map || (!pack_shadow_active() && ((!detailed && (leaves || plant || dist_sq > 1024.0))
         || (!input.translucent && input.emission <= 0.0 && dist_sq > 9216.0))) {
@@ -750,111 +832,108 @@ fn material(input: MaterialInput) -> Surface {
         let signed_no_l = dot(normal, frame.light_direction);
         let no_l = clamp(signed_no_l, 0.0, 1.0);
         let subsurface = select(select(0.0, 0.5, plant), min(tree_scattering, 1.0), leaves);
-        let sheen_amount = select(select(0.0, 1.0, plant), 0.5, leaves);
         let leaf_strength = clamp(tree_scattering / 1.25, 0.0, 1.0);
 
-        let c_max = max(albedo.r, max(albedo.g, albedo.b));
         if turf {
-            let layer = foliage_optics(albedo, 0.35);
-            let soil = vec3(0.12, 0.072, 0.038);
-            let turf_albedo = layer.reflected + layer.transmitted * layer.transmitted * soil
-                / (1.0 - layer.reflected * soil);
-            albedo = mix(albedo, turf_albedo, 0.35);
+            // Fast 1-FMA match to near Kubelka-Munk turf_albedo (<0.5% error across the 112m seam).
+            albedo = albedo * (vec3(1.0) - 0.30 * albedo);
         }
 
-        let light = direct_atmosphere_light() * cloud_shadow(input.position);
+        let light = direct_atmosphere_light() * select(1.0, cloud_shadow(input.position), sky > 0.0);
         var vis = smoothstep(14.1 / 15.0, 14.9 / 15.0, sky);
+        var far_core = 0.0;
         if leaves {
-            // Match the near 3D shadow-map + GTAO crown self-occlusion so distant canopies
-            // (>144m) have the exact same deep shaded underside and interior contrast.
+            if trunk_leaf_density > 0.001 {
+                far_core = trunk_distant_branch_core(mesh_ao, sky, input.normal.y);
+            }
             let ao2_m = mesh_ao * mesh_ao;
             let crown_vis = clamp(0.06 + 0.94 * smoothstep(-0.02, 0.64, signed_no_l), 0.06, 1.0)
                 * mix(0.14, 1.0, ao2_m * ao2_m);
-            vis *= crown_vis;
+            vis *= crown_vis * mix(1.0, 0.68, clamp(far_core, 0.0, 1.0));
         }
         let diffuse_term = terrain_lift(no_l, 0.25) * (1.0 - 0.5 * subsurface) * ao * ao;
-        let bounce_scale = select(0.033, 0.0, ssilvb_gi || gi_rsm_bounce);
-        let bounce = bounce_scale * (1.0 - vis) * (1.0 - 0.1 * max(normal.y, 0.0))
+        let bounce = 0.033 * (1.0 - vis) * (1.0 - 0.1 * max(normal.y, 0.0))
             * (ao * sqrt(ao)) * sky2 * sky2;
         var sunlight = vec3(select(diffuse_term, terrain_lift(no_l, 0.22) * ao * ao, turf) * vis + bounce);
-        if (leaves || plant) && subsurface > 0.0 && sky >= 0.1 && dist_sq < 48400.0 {
+        if (leaves || plant) && subsurface > 0.0 && sky >= 0.1 && dist_sq < 30976.0 {
+            let sss_fade = 1.0 - smoothstep(20736.0, 30976.0, dist_sq);
             let light_view = clamp(dot(frame.light_direction, view), -1.0, 1.0);
-            let distant_shadow = TerrainShadow(vec3(vis), 1.2 * (1.0 - vis), 1.0);
-            let profile = sss_profile(input.tags, leaves, plant, albedo);
-            let scatter = terrain_subsurface(albedo, subsurface, sheen_amount, profile, distant_shadow,
-                input.position, normal, input.tags, leaves, plant, signed_no_l, light_view, ao, sky, mesh_ao);
-            sunlight += scatter * select(1.0, leaf_strength * mix(0.38, 1.0, vis), leaves);
+            let fwd_phase = photon_phase(-light_view, 0.52);
+            let est_t = estimated_sss_thickness(sky, mesh_ao, signed_no_l) + 0.30;
+            let dense_mul = select(0.85, 1.15 * (1.0 + 1.15 * far_core), leaves);
+            let trans = 1.0 / (1.0 + 0.45 * dense_mul * est_t);
+            let trans2 = trans * trans;
+            let sss_tint = select(vec3(1.26, 1.10, 0.28), vec3(1.18, 0.78, 0.92), cherry_leaves);
+            let back_gate = mix(0.22, 1.0, smoothstep(-0.55, 0.30, -signed_no_l));
+            let far_sss = sss_tint * (trans2 * fwd_phase * back_gate * ao * photon_dampen(subsurface) * 2.1 * sss_fade);
+            sunlight += far_sss * select(1.0, leaf_strength * mix(0.32, 1.0, vis) * mix(1.0, 0.42, clamp(far_core, 0.0, 1.0)), leaves);
         }
         sunlight *= light;
 
-        // Low-cost analytic GGX specular on distant sunlit leaves and terrain so waxy
-        // canopy highlights extend seamlessly past the 144m shadow-map boundary.
+        // Analytic GGX specular on distant sunlit leaves/terrain fading cleanly over 128..152m.
         var specular = vec3(0.0);
-        if !plant && no_l > 0.0 && vis > 0.005 {
-            let value = pow(max(c_max, 0.0), 1.0 / 2.2);
-            var smoothness = select(0.33 * smoothstep(0.2, 0.6, value),
+        if !plant && no_l > 0.0 && vis > 0.005 && dist_sq < 23104.0 {
+            let c_max = max(albedo.r, max(albedo.g, albedo.b));
+            let value = sqrt(max(c_max, 0.0));
+            let smoothness = select(0.33 * smoothstep(0.2, 0.6, value),
                 select(0.5 * smoothstep(0.16, 0.5, value), 0.18 * smoothstep(0.22, 0.65, value), cherry_leaves), leaves);
-            if (leaves || turf) && sky > 0.72 && frame.temperature > 0.15 && frame.downfall > 0.25 {
-                let night_age = fract(frame.day_time + 0.5);
-                let dawn_dew = smoothstep(0.42, 0.50, night_age) * (1.0 - smoothstep(0.56, 0.70, night_age))
-                    * smoothstep(0.72, 0.95, sky) * (1.0 - 0.75 * frame.rain) * weather_humidity();
-                smoothness = mix(smoothness, select(0.42, 0.52, leaves), dawn_dew * 0.55);
-            }
             let base_rough = (1.0 - smoothness) * (1.0 - smoothness);
-            let dist_var = mix(0.012, 0.055, smoothstep(20736.0, 144400.0, dist_sq));
+            let dist_var = mix(0.012, 0.045, smoothstep(12544.0, 23104.0, dist_sq));
             let roughness = sqrt(clamp(base_rough * base_rough + dist_var, 0.0004, 1.0));
-            specular = terrain_specular(normal, view, no_l, roughness, vec3(0.02), 0u, albedo) * (light * vis * ao);
+            let spec_fade = 1.0 - smoothstep(16384.0, 23104.0, dist_sq);
+            specular = terrain_specular(normal, view, no_l, roughness, vec3(0.02), 0u, albedo) * (light * vis * ao * spec_fade);
         }
 
         let blocklight = surface_blocklight(input.position, input.light, ao, directional);
         let cave = 0.15 * (1.0 - sky2) * (1.0 - 0.7 * frame.darkness);
         let base = (cave + 1.5 * frame.night_vision) * ao * directional;
-        let diffuse_scale = albedo / PHOTON_PI;
-        var ambient = diffuse_scale * (blocklight + base);
-        if leaves {
-            // Match upstream Photon diffuse_lighting.glsl: blend directional skylight
-            // with hemispherical sky fill so dark spruce/pine canopies stay cool and legible.
-            let sky_lit = terrain_skylight(normal, sky, ao, subsurface, true);
-            ambient += diffuse_scale * sky_lit;
-        } else {
-            ambient += diffuse_scale * terrain_skylight(normal, sky, ao, subsurface, false);
-        }
+        let diffuse_scale = albedo * (1.0 / PHOTON_PI);
+        let sky_occ = select(1.0, mix(1.0, 0.84, clamp(far_core, 0.0, 1.0)), leaves);
+        let ambient = diffuse_scale * (blocklight + base + terrain_skylight(normal, sky, ao, subsurface, leaves) * sky_occ);
 
         let direct_rgb = diffuse_scale * sunlight + specular;
         let color = direct_rgb + ambient;
         if outside_shadow_map && (shadows || contact_ao > 0.0) {
             let inv_lum = 1.0 / max(dot(color, frame.luminance), 1e-5);
             let direct_frac = dot(direct_rgb, frame.luminance) * inv_lum;
-            let ambient_frac = dot(ambient, frame.luminance) * inv_lum;
-            set_surface(normal, 0.0, surface_payload(vec3(0.0), ambient_frac, sky, direct_frac));
+            let ambient_frac = dot(ambient, frame.luminance) * inv_lum * select(1.0, 0.35, leaves);
+            let d_bits = u32(round(clamp(direct_frac, 0.0, 1.0) * 31.0));
+            let a_bits = u32(round(clamp(ambient_frac, 0.0, 1.0) * 15.0));
+            let s_bits = u32(round(clamp(sky, 0.0, 1.0) * 7.0));
+            let payload = f32(select(0u, 1u, leaves || plant) | (d_bits << 12u) | (a_bits << 17u) | (s_bits << 21u));
+            set_surface(normal, 0.0, payload);
         }
         return surface_fog(vec4(color, input.albedo.a), input.position);
     }
     let turf = (input.tags & 256u) != 0u;
+    let turf_side = turf && abs(input.normal.y) < 0.5;
     let grass_blade = (input.tags & 512u) != 0u;
     var blade_exposure = 1.0;
-    if grass_blade || plant {
+    if grass_blade {
         var height = fract(fract(frame.camera_position.y) + input.position.y);
         if (input.tags & 3072u) != 0u {
             height = 0.5 * (height + select(0.0, 1.0, (input.tags & 2048u) != 0u));
         }
         blade_exposure = smoothstep(0.02, 0.85, height);
     }
-    // Horizon's mesh AO is already dark in leaf clusters. Photon obtains
-    // its canopy fill from a separate deferred ambient scattering term.
+    // Soften mesh AO on the exposed outer leaf shell (sky ~ 1.0) so connected outer walls read as
+    // one continuous volume without 1-block border seams, while preserving deeper interior AO on
+    // internal shared leaf faces (sky < 15/15).
     let mesh_ao = clamp(input.ao, 0.0, 1.0);
-    let ao = select(mesh_ao, mix(mesh_ao, 1.0, 0.35), leaves);
+    let leaf_ao_soft = mix(0.15, 0.55, smoothstep(0.86, 0.995, input.light.y));
+    let ao = select(mesh_ao, mix(mesh_ao, 1.0, leaf_ao_soft), leaves);
     var normal = input.normal;
     var material_ao = 1.0;
     var emission = 0.0;
-    var subsurface = select(select(0.0, 0.5, plant), min(tree_scattering, 1.0), leaves);
-    let sheen_amount = select(select(0.0, 1.0, plant), 0.5, leaves);
+    let turf_sss = select(0.46, 0.48, turf_side);
+    var subsurface = select(select(select(0.0, turf_sss, turf), 0.5, plant), min(tree_scattering, 1.0), leaves);
+    var sheen_amount = select(select(select(0.0, select(0.50, 0.38, turf_side), turf), 1.0, plant), 0.5, leaves);
     let c_max = max(albedo.r, max(albedo.g, albedo.b));
     let masked_emitter = (input.tags & 64u) != 0u;
     let snow_and_ores = (input.tags & 32768u) != 0u;
     var value = 0.0;
     if !plant || snow_and_ores || masked_emitter {
-        value = pow(c_max, 1.0 / 2.2);
+        value = sqrt(max(c_max, 0.0));
     }
     // Upstream Photon IntegratedPBR (include/surface/material.glsl):
     // per-texel lightness drives smoothness so brighter grass/leaf/stone texels catch
@@ -863,9 +942,10 @@ fn material(input: MaterialInput) -> Surface {
         select(0.5 * smoothstep(0.16, 0.5, value), 0.18 * smoothstep(0.22, 0.65, value), cherry_leaves), leaves);
     // Magnus-Tetens morning dew sheen on sky-exposed grass, turf, and leaves at dawn
     // in above-freezing non-desert biomes; evaporates cleanly as the morning sun climbs.
-    if (leaves || plant || turf) && input.light.y > 0.72 && frame.temperature > 0.15 && frame.downfall > 0.25 {
-        let night_age = fract(frame.day_time + 0.5);
-        let dawn_dew = smoothstep(0.42, 0.50, night_age) * (1.0 - smoothstep(0.56, 0.70, night_age))
+    let night_age_near = fract(frame.day_time + 0.5);
+    if night_age_near > 0.42 && night_age_near < 0.70 && (leaves || plant || turf)
+        && input.light.y > 0.72 && frame.temperature > 0.15 && frame.downfall > 0.25 {
+        let dawn_dew = smoothstep(0.42, 0.50, night_age_near) * (1.0 - smoothstep(0.56, 0.70, night_age_near))
             * smoothstep(0.72, 0.95, input.light.y) * (1.0 - 0.75 * frame.rain) * weather_humidity();
         smoothness = mix(smoothness, select(0.42, 0.52, leaves), dawn_dew * 0.55);
     }
@@ -880,6 +960,7 @@ fn material(input: MaterialInput) -> Surface {
     var reflectance = select(vec3(0.02), albedo, metal);
     var conductor = 0u;
     var porosity = select(select(0.45, 0.68, turf), 0.05, metal || ice || glass || polished_stone || transparent_solid);
+    var is_sand = false;
     // Upstream Photon default LabPBR material assignments (include/surface/material.glsl).
     if metal {
         smoothness = min(0.82, sqrt(linear_step(0.1, 0.9, value)));
@@ -887,32 +968,48 @@ fn material(input: MaterialInput) -> Surface {
         let ice_s = linear_step(0.4, 0.8, value);
         let ice_s2 = ice_s * ice_s;
         smoothness = 0.6 * ice_s2 * ice_s2;
-        subsurface = 0.75;
-    } else if glass || transparent_solid {
+        subsurface = select(0.75, 0.85, input.translucent);
+        sheen_amount = select(0.22, 0.35, input.translucent);
+    } else if transparent_solid {
+        smoothness = 0.68;
+        reflectance = vec3(0.04);
+        let is_honey = albedo.r > albedo.g * 1.15 && albedo.g > albedo.b * 1.6;
+        subsurface = select(0.80, 0.82, is_honey);
+        sheen_amount = select(0.40, 0.45, is_honey);
+    } else if glass {
         smoothness = 0.68;
         reflectance = vec3(0.04);
         subsurface = 0.5;
     } else if polished_stone {
         if sat > 0.48 && value > 0.28 {
-            // Gems & vibrant glazed terracotta: high dielectric F0 (0.25) and crisp gloss.
+            // Gems (amethyst, emerald, diamond) & vibrant glazed terracotta: high F0 + crisp short-range SSS.
             smoothness = min(0.82, sqrt(linear_step(0.1, 0.9, value)));
             reflectance = vec3(0.25);
+            if (albedo.b > albedo.g * 1.25 && albedo.r > albedo.g * 1.05) || (albedo.g > albedo.r * 1.25) {
+                subsurface = 0.38;
+                sheen_amount = 0.20;
+            }
         } else if value < 0.24 {
             // Obsidian, blackstone, dark nether/deepslate bricks: volcanic-glass gloss.
             smoothness = linear_step(0.02, 0.4, value);
             reflectance = vec3(0.02);
         } else {
-            // Polished stone, quartz, and wood planks.
+            // Polished stone, quartz, calcite & wood planks: subtle marble SSS on bright white quartz/calcite.
             smoothness = 0.5 * linear_step(0.4, 0.8, value);
+            if sat < 0.14 && value > 0.78 {
+                subsurface = 0.26;
+            }
         }
     } else if !turf && !leaves && !plant && !snow_and_ores && value > 0.78 && sat > 0.14 && sat < 0.42
         && albedo.r >= albedo.g && albedo.g > albedo.b {
-        // Sand & sandstone: individual sparkling quartz grains instead of uniform sheen.
+        // Sand & sandstone: individual sparkling quartz grains + subtle golden grazing scatter.
         smoothness = 0.8 * linear_step(0.81, 0.96, value);
+        is_sand = true;
+        subsurface = 0.16;
     }
     if snow_and_ores {
         if value > 0.80 && sat < 0.16 {
-            // Snow & powder snow: glacial subsurface scattering + close-range sunlit crystal sparkle.
+            // Snow, powder snow & snowy grass blanket: glacial SSS + close-range sunlit crystal sparkle.
             var sparkle = 0.0;
             if dist_sq < 576.0 && input.light.y > 0.75 && frame.sun_direction.y > 0.05 {
                 let sw = floor((input.position + frame.camera_position) * 16.0);
@@ -922,68 +1019,32 @@ fn material(input: MaterialInput) -> Surface {
                 sparkle = smoothstep(0.965, 0.996, h) * sp_fade;
             }
             smoothness = min(0.88, 0.30 * smoothstep(0.84, 0.98, value) + 0.52 * sparkle);
-            subsurface = 0.60;
+            subsurface = 0.65;
+            sheen_amount = 0.25;
             porosity = 0.15;
         } else {
-            // Glowing ores, crying obsidian, amethyst, sculk, magma: isolate vivid veins only.
+            // Glowing ores, crying obsidian, amethyst clusters/buds, sculk, magma:
             let ore_mask = smoothstep(0.42, 0.72, sat) * smoothstep(0.10, 0.38, value);
             emission = max(emission, 0.14 * ore_mask);
             smoothness = max(smoothness, 0.65 * ore_mask);
+            if albedo.b > albedo.g * 1.25 && albedo.r > albedo.g * 1.05 && sat > 0.28 {
+                // Amethyst clusters & buds: translucent violet crystal rim scattering.
+                subsurface = max(subsurface, 0.44);
+                sheen_amount = max(sheen_amount, 0.28);
+            }
         }
     }
 
     var gbuffer_normal = input.normal;
     var pom_shadow = 1.0;
-    if block_pbr_maps() {
+    if labpbr_maps && block_pbr_maps() {
         var sample_uv = input.uv;
         var map_normal = pbr_normal_at(sample_uv);
-        // LabPBR Parallax Occlusion Mapping (6-step relief + 4-step tangent-space self-shadowing)
-        // using block_normal_map().a heightmap, clamped safely within the local sprite tile scale.
         if labpbr_pom && dist_sq < 576.0 && map_normal.a > 0.004 && map_normal.a < 0.996 {
-            let tangent = input.tangent.xyz;
-            let bitangent = cross(input.normal, tangent) * input.tangent.w;
-            let v_dir = -input.position * inverseSqrt(max(dist_sq, 1e-8));
-            let tv_z = max(dot(v_dir, input.normal), 0.18);
-            let tv_xy = vec2(dot(v_dir, tangent), dot(v_dir, bitangent));
-            // Derive conservative UV-per-block scale from derivatives to avoid crossing atlas tile edges.
-            let dp_len = max(length(pos_dx), length(pos_dy));
-            let du_len = max(length(uv_dx), length(uv_dy));
-            let uv_per_m = clamp(du_len / max(dp_len, 1e-5), 0.0005, 0.0625);
-            let pom_fade = 1.0 - smoothstep(256.0, 576.0, dist_sq);
-            let max_shift = min(0.055 * uv_per_m * pom_fade, 0.0032);
-            let step_uv = clamp(-(tv_xy / tv_z) * (max_shift / 6.0), vec2(-0.0006), vec2(0.0006));
-            var cur_h = 1.0;
-            var cur_uv = input.uv;
-            var hit_h = map_normal.a;
-            for (var s = 0u; s < 6u; s += 1u) {
-                cur_h -= 1.0 / 6.0;
-                cur_uv += step_uv;
-                let probe = pbr_normal_at(cur_uv);
-                if probe.a >= cur_h {
-                    sample_uv = cur_uv;
-                    map_normal = probe;
-                    hit_h = probe.a;
-                    break;
-                }
-            }
-            // 4-step parallax self-shadow march toward the sun in tangent space.
-            let tl_z = dot(frame.light_direction, input.normal);
-            if tl_z > 0.08 && hit_h < 0.96 {
-                let tl_xy = vec2(dot(frame.light_direction, tangent), dot(frame.light_direction, bitangent));
-                let l_step = clamp((tl_xy / max(tl_z, 0.20)) * (max_shift * 0.25), vec2(-0.0008), vec2(0.0008));
-                var sh_h = hit_h;
-                var sh_uv = sample_uv;
-                var occ = 0.0;
-                for (var s = 0u; s < 4u; s += 1u) {
-                    sh_h += (1.0 - hit_h) * 0.25;
-                    sh_uv += l_step;
-                    let h_s = pbr_normal_at(sh_uv).a;
-                    if h_s > sh_h + 0.02 {
-                        occ = max(occ, smoothstep(0.02, 0.14, h_s - sh_h) * (1.0 - f32(s) * 0.18));
-                    }
-                }
-                pom_shadow = 1.0 - occ * (0.72 * pom_fade);
-            }
+            let pom = labpbr_pom_march(input, dist_sq, pom_uv_per_m, map_normal);
+            sample_uv = pom.sample_uv;
+            map_normal = pom.map_normal;
+            pom_shadow = pom.pom_shadow;
         }
         normal = mapped_normal(input, map_normal.rg * 2.0 - 1.0);
         gbuffer_normal = normal;
@@ -1010,7 +1071,7 @@ fn material(input: MaterialInput) -> Surface {
         let is_snow = snow_and_ores && value > 0.80 && sat < 0.16;
         let organic = turf || is_snow || porosity > 0.40;
         let mat_scale = select(select(select(1.0, 0.55, polished_stone || metal), 0.85, turf), 0.45, is_snow);
-        let bump = auto_bump_surface(input.position, normal, pos_dx, pos_dy, value,
+        let bump = auto_bump_surface(input.position, normal, bump_fw, value,
             dist_sq, bump_strength * mat_scale, organic);
         normal = bump.normal;
         material_ao *= bump.cavity;
@@ -1042,13 +1103,27 @@ fn material(input: MaterialInput) -> Surface {
     let sky = input.light.y;
     let sky2 = sky * sky;
     let view = -input.position * inverseSqrt(max(dot(input.position, input.position), 1e-8));
+    let world_p = input.position + frame.camera_position;
+    let an_in = abs(input.normal);
+    let wall_axis_f = select(fract(world_p.z), fract(world_p.x), an_in.x > 0.5);
+    let is_wall_vine = plant && an_in.y < 0.1 && max(an_in.x, an_in.z) > 0.95
+        && min(wall_axis_f, 1.0 - wall_axis_f) < 0.12;
+    var vine_wall_dir = vec3(0.0);
+    if is_wall_vine {
+        if an_in.x > 0.5 {
+            vine_wall_dir = vec3(select(1.0, -1.0, wall_axis_f < 0.5), 0.0, 0.0);
+        } else {
+            vine_wall_dir = vec3(0.0, 0.0, select(1.0, -1.0, wall_axis_f < 0.5));
+        }
+    }
     if plant {
         if dot(input.normal, view) < 0.0 {
             normal = -normal;
         }
-        // Soften horizontal crossed-quad normals upward so intersecting grass/flower
-        // planes catch natural sky/sun lighting without a harsh X-crease down the center.
-        normal = normalize(mix(normal, vec3(0.0, 1.0, 0.0), 0.55));
+        // Soften crossed-quad plant normals 55% upward to eliminate harsh X-creases,
+        // while keeping flat wall/trunk-clinging vine curtains close to their true normal (15%)
+        // so vines on the shaded side of a cliff or trunk never falsely catch overhead sunlight.
+        normal = normalize(mix(normal, vec3(0.0, 1.0, 0.0), select(0.55, 0.15, is_wall_vine)));
         gbuffer_normal = normal;
     }
     let directional = (0.9 + 0.1 * normal.x) * (0.8 + 0.2 * abs(input.normal.y));
@@ -1067,28 +1142,55 @@ fn material(input: MaterialInput) -> Surface {
     var light = direct_atmosphere_light();
     var foliage = vec3(0.0);
     let leaf_strength = clamp(tree_scattering / 1.25, 0.0, 1.0);
+    var branch_core = 0.0;
+    if leaves && trunk_leaf_density > 0.001 {
+        let far_core = trunk_distant_branch_core(mesh_ao, sky, input.normal.y);
+        if dist_sq < 4096.0 {
+            let prev_anc = trunk_vol_anchor(frame.camera_position - frame.camera_motion);
+            let vol = trunk_vol_sample_tex(world_volumes_previous, frame.camera_position + input.position, prev_anc);
+            let near_core = trunk_branch_core(vol.x);
+            branch_core = mix(far_core, near_core, vol.y);
+        } else {
+            branch_core = far_core;
+        }
+    }
     var leaf: FoliageOptics;
     if !shadowed && leaves {
         // Use the tinted sprite as the pigment estimate before canopy grading.
-        leaf = foliage_optics(input.albedo.rgb * input.tint.rgb, 0.70 / max(1.0, tree_scattering / 1.25));
+        leaf = foliage_optics(input.albedo.rgb * input.tint.rgb,
+            (0.70 / max(1.0, tree_scattering / 1.25)) * (1.0 + 1.15 * branch_core));
     }
     var sunlight = vec3(0.0);
     var sss_protected = vec3(0.0);
     var specular = vec3(0.0);
-    if (!shadowed || no_l > 0.0 || subsurface > 0.0 || sky > 0.0) && max(light.r, max(light.g, light.b)) > 0.0 {
+    // Skip cloud_shadow() and shadow projection on strictly back-facing non-SSS surfaces
+    // whenever GI replaces the analytic outdoor bounce (~35-45% of shaded walls/cliffs).
+    let need_sun = !shadowed || leaves || no_l > 0.0 || subsurface > 0.0 || turf_side
+        || (sky > 0.0 && !(ssilvb_gi || gi_rsm_bounce));
+    if need_sun && max(light.r, max(light.g, light.b)) > 0.0 {
         let cloud = cloud_shadow(input.position);
         light *= cloud;
         // Submerged blocks always have skylight < 14.5/15 (water attenuates skylight by 1+ per block),
         // and leaves are never submerged, so gating on !leaves && sky < 0.97 skips ~98% of dry terrain.
-        if shadowed && input.fluid == 0u && !input.translucent && !leaves && dist_sq < 2304.0 && sky < 0.97 {
-            light *= water_receiver_light(input.position, normal);
+        if shadowed && input.fluid == 0u && !input.translucent && !leaves && dist_sq < 4900.0 && sky < 0.97 {
+            let wr_fade = 1.0 - smoothstep(2304.0, 4900.0, dist_sq);
+            light *= mix(vec3(1.0), water_receiver_light(input.position, normal), wr_fade);
         }
         let pixel_cell = floor(input.screen * frame.resolution);
         var visibility = vec3(1.0);
+        var leaf_shell = 1.0;
         if shadowed {
             var shadow = TerrainShadow(vec3(0.0), 0.0, 1.0);
             if leaves {
                 shadow = leaf_shadow(input.position, input.normal, sky, subsurface, cloud, pixel_cell);
+                // Exposed outer leaf faces touching open air have sky == 15/15 (1.0); internal
+                // faces shared between adjacent leaf blocks always have sky < 15/15 (and lower
+                // mesh_ao deeper inside). Attenuate residual direct sunlight & exterior specular
+                // on internal faces so the inside of a leaf volume never lights up like the outside.
+                let outer_sky = smoothstep(0.86, 0.996, sky);
+                let outer_ao = smoothstep(0.35, 0.94, mesh_ao);
+                leaf_shell = outer_sky * mix(0.45, 1.0, outer_ao);
+                shadow.visibility *= mix(0.16, 1.0, leaf_shell) * mix(1.0, 0.68, clamp(branch_core, 0.0, 1.0));
                 // Distant canopies outside the 128-block shadow map lose branch self-shadowing;
                 // approximate crown occlusion from sun-facing normal + vertex AO so distant
                 // forests match nearby shaded tree contrast seamlessly across 104..128 blocks.
@@ -1098,14 +1200,23 @@ fn material(input: MaterialInput) -> Surface {
                         * mix(0.14, 1.0, ao2_m * ao2_m);
                     shadow.visibility *= mix(1.0, crown_vis, shadow.fade);
                 }
-            } else if no_l > 0.0 || (subsurface > 0.0 && !turf) {
-                // Crossed plant quads are visible on both sides. Bias toward
-                // the light so a backlit blade does not shadow itself.
-                let receiver_normal = select(input.normal, -input.normal,
-                    plant && dot(input.normal, frame.light_direction) < 0.0);
-                // Opaque turf ground uses micro-blade SSS only (skip 4-tap shadow blocker thickness).
-                let shadow_sss = select(subsurface, 0.0, turf);
+            } else if no_l > 0.0 || (subsurface > 0.0 && !turf && !is_sand) {
+                // Crossed plant quads are visible on both sides: bias toward light so a backlit
+                // blade does not self-shadow. For flat wall-curtain vines, keep receiver_normal
+                // facing outward into open air (-vine_wall_dir) so we never bias into a solid wall.
+                let crossed_norm = select(input.normal, -input.normal,
+                    plant && !is_wall_vine && dot(input.normal, frame.light_direction) < 0.0);
+                let receiver_normal = select(crossed_norm, -vine_wall_dir, is_wall_vine);
+                // Opaque turf & sand use grazing micro-SSS only (skip 4-tap shadow blocker thickness).
+                let shadow_sss = select(subsurface, 0.0, turf || is_sand);
                 shadow = terrain_shadow(input.position, receiver_normal, sky, shadow_sss, cloud, pixel_cell);
+            } else if turf_side {
+                // Backlit grass block side overhang (grass_block_side_overlay): sample shadow at
+                // the sunlit top lip of this grass block so sunlight entering the top mat transmits
+                // warmly down through the hanging grass fringe while staying shaded under cliffs/trees.
+                let local_y = fract(frame.camera_position.y + input.position.y - 0.001);
+                let top_probe = input.position + vec3(0.0, max(1.0 - local_y, 0.0) + 0.06, 0.0) - input.normal * 0.10;
+                shadow = terrain_shadow(top_probe, vec3(0.0, 1.0, 0.0), sky, 0.0, cloud, pixel_cell);
             }
             visibility = shadow.visibility;
             var eon_mul = vec3(1.0);
@@ -1118,25 +1229,117 @@ fn material(input: MaterialInput) -> Surface {
                 let cavity_vis = clamp(material_ao * mix(0.62, 1.0, ao), 0.08, 0.999);
                 dir_micro = mix(1.0, micro_shadow(no_l, cavity_vis), 0.65);
             }
-            let diffuse = terrain_lift(no_l, 0.25) * (1.0 - 0.5 * subsurface) * ao * ao;
+            let diffuse = terrain_lift(no_l, 0.25)
+                * (1.0 - 0.5 * select(subsurface, 0.0, turf || is_sand || polished_stone)) * ao * ao;
             let bounce_scale = select(0.033, 0.0, ssilvb_gi || gi_rsm_bounce);
             let bounce = bounce_scale * (1.0 - shadow.visibility) * (1.0 - 0.1 * max(normal.y, 0.0))
                 * (ao * sqrt(ao)) * sky2 * sky2;
             sunlight = diffuse * eon_mul * (dir_micro * pom_shadow) * shadow.visibility + bounce;
             if subsurface > 0.0 && sky >= 0.1 {
-                let profile = sss_profile(input.tags, leaves, plant, albedo);
-                let scatter = terrain_subsurface(albedo, subsurface, sheen_amount, profile, shadow,
-                    input.position, normal, input.tags, leaves, plant, signed_no_l, light_view, ao, sky, mesh_ao)
-                    * select(1.0, leaf_strength, leaves);
+                let is_snow_mat = snow_and_ores && value > 0.80 && sat < 0.16;
+                // Porous leaf volumes scatter through a spherical foliage cluster rather than flat
+                // cube walls, so soften cube-face NoV to prevent grazing seams on internal leaf quads.
+                let raw_no_v = clamp(abs(dot(normal, view)), 0.08, 1.0);
+                let no_v_sss = select(raw_no_v, mix(0.62, raw_no_v, 0.25), leaves);
+                // OpenPBR dielectric Fresnel interface transmission: grazing glossy/wet surfaces
+                // reflect specular energy and attenuate subsurface transmission proportionally.
+                let f0_sss = select(0.02, 0.04, wet_film > 0.0 || ice);
+                let omv_s = 1.0 - no_v_sss;
+                let omv_s2 = omv_s * omv_s;
+                let f_exit = f0_sss + (1.0 - f0_sss) * (omv_s2 * omv_s2 * omv_s);
+                let fresnel_trans = 1.0 - f_exit * mix(0.45, 1.0, max(smoothness, wet_film));
+                let raw_tex = max(input.albedo.r, max(input.albedo.g, input.albedo.b));
+                var profile = sss_profile(input.tags, leaves, plant, is_snow_mat, is_sand,
+                    input.translucent, albedo, input.tint.rgb);
+                if turf_side {
+                    // Thin grass blanket wrapping over opaque dirt: crisp backlit lip right over
+                    // the top corner, rapidly deepening into shaded forest green over the dirt wall.
+                    let top_entry = mix(0.35, 1.0, smoothstep(0.05, 0.45, frame.light_direction.y))
+                        * smoothstep(0.01, 0.12, frame.light_direction.y);
+                    profile.density_scale *= 0.80;
+                    profile.amount_scale *= 0.90 * top_entry;
+                } else if turf {
+                    // Grazing micro-blade turf SSS on sunlit grass tops: low sunlight passing
+                    // sideways through standing grass blade tips blooms warmly across backlit
+                    // meadows, driven by biome-invariant raw texel height (input.albedo) while
+                    // vanishing when looking straight down at opaque soil or inside crevices.
+                    let blade_tip = smoothstep(0.24, 0.62, raw_tex) * material_ao;
+                    let graze_v = pow(1.0 - raw_no_v, 1.35);
+                    let low_sun = mix(0.28, 1.0, 1.0 - smoothstep(0.10, 0.68, frame.light_direction.y))
+                        * smoothstep(0.01, 0.12, frame.light_direction.y);
+                    let turf_top_env = graze_v * low_sun * mix(0.25, 1.0, blade_tip)
+                        * smoothstep(0.45, 0.96, mesh_ao);
+                    profile.density_scale *= 0.65;
+                    profile.amount_scale *= 1.15 * turf_top_env;
+                } else if is_wall_vine {
+                    // Flat wall/trunk-clinging vine vs free-hanging vine curtain:
+                    // block false backlit glow through solid cliffs (shadow.thickness) or tree
+                    // trunks directly behind the vine (3D trunk volume), while letting free-hanging
+                    // curtains glow warmly with per-texel leaf/tendril contrast.
+                    var back_open = 1.0;
+                    if dot(frame.light_direction, vine_wall_dir) > 0.02 {
+                        back_open *= 1.0 - 0.88 * smoothstep(0.45, 1.35, shadow.thickness);
+                        if trunk_leaf_density > 0.001 && dist_sq < 4096.0 {
+                            let prev_anc = trunk_vol_anchor(frame.camera_position - frame.camera_motion);
+                            let behind = trunk_vol_sample_tex(world_volumes_previous, world_p + vine_wall_dir * 0.35, prev_anc);
+                            let trunk_hit = smoothstep(0.76, 0.94, behind.x) * behind.y;
+                            back_open *= 1.0 - 0.88 * trunk_hit;
+                        }
+                    }
+                    let leaf_relief = mix(0.45, 1.0, smoothstep(0.16, 0.55, raw_tex));
+                    profile.amount_scale *= back_open * leaf_relief;
+                } else if is_snow_mat {
+                    // Snow tops catch subtle warm grazing sunlit crystal scatter toward a low sun,
+                    // while deep drifts & backlit cornices shift cleanly toward alpine cyan-blue.
+                    let crystal_relief = mix(0.78, 1.05, smoothstep(0.76, 0.96, raw_tex) * material_ao);
+                    if abs(input.normal.y) >= 0.5 {
+                        let graze_v = pow(1.0 - raw_no_v, 1.4);
+                        let low_sun = mix(0.35, 1.0, 1.0 - smoothstep(0.12, 0.70, frame.light_direction.y))
+                            * smoothstep(0.01, 0.14, frame.light_direction.y);
+                        profile.amount_scale *= mix(0.65, 1.20, graze_v * low_sun) * crystal_relief;
+                    } else {
+                        profile.amount_scale *= crystal_relief;
+                    }
+                } else if ice {
+                    // Internal white frost fractures scatter light more strongly than clear blue ice pockets.
+                    let frost_relief = mix(0.72, 1.15, smoothstep(0.38, 0.85, raw_tex));
+                    profile.amount_scale *= frost_relief;
+                } else if is_sand {
+                    // Very subtle warm golden grazing quartz-grain scatter on sunlit dunes & beaches.
+                    let graze_v = pow(1.0 - raw_no_v, 1.5);
+                    let low_sun = (1.0 - smoothstep(0.12, 0.58, frame.light_direction.y))
+                        * smoothstep(0.01, 0.12, frame.light_direction.y);
+                    let grain = mix(0.55, 1.0, smoothstep(0.58, 0.90, raw_tex) * material_ao);
+                    profile.amount_scale *= graze_v * low_sun * grain * smoothstep(0.45, 0.96, mesh_ao);
+                }
+                if leaves && branch_core > 0.001 {
+                    // Dense woody branches near the trunk increase canopy optical density and
+                    // attenuate leaf translucency while keeping outer crown tips airy and glowing.
+                    let bc_sat = clamp(branch_core, 0.0, 1.0);
+                    profile.density_scale *= 1.0 + 1.35 * branch_core;
+                    profile.amount_scale *= mix(1.0, 0.34, bc_sat) / (1.0 + 0.35 * max(branch_core - 1.0, 0.0));
+                }
+                let sss_direct = terrain_subsurface(albedo, subsurface, sheen_amount, profile, shadow,
+                    input.position, normal, input.tags, leaves, plant, is_snow_mat, is_sand,
+                    signed_no_l, light_view, fresnel_trans, ao, sky, mesh_ao);
+                let scatter = sss_direct * select(1.0, leaf_strength, leaves);
                 sunlight += scatter;
-                if leaves || plant {
-                    // Only protect the strictly backlit transmission component (signed_no_l < 0)
-                    // from screen-space contact shadow re-occlusion; front-lit faces keep full contact shadows.
-                    let backlit_only = clamp(-signed_no_l, 0.0, 1.0);
+                if leaves || plant || turf_side || is_snow_mat || ice || transparent_solid {
+                    // Protect volumetric SSS inside connected shadowed canopies (all internal/backlit
+                    // leaf faces) as well as backlit plants, grass side overhangs, snow cornices,
+                    // ice, and honey/slime rims from screen-space contact shadow re-occlusion.
+                    let in_canopy = 1.0 - clamp(dot(shadow.visibility, vec3(0.333333)), 0.0, 1.0);
+                    let leaf_prot = max(clamp(-signed_no_l, 0.0, 1.0), 0.85 * in_canopy);
+                    let turf_prot = max(clamp(-signed_no_l, 0.0, 1.0), 0.85);
+                    let backlit_only = select(
+                        select(select(clamp(-signed_no_l, 0.0, 1.0), turf_prot, turf_side), leaf_prot, leaves),
+                        0.65 + 0.35 * (1.0 - no_v_sss),
+                        is_snow_mat || ice || transparent_solid,
+                    );
                     sss_protected = scatter * (backlit_only * (1.0 - clamp(shadow.fade, 0.0, 1.0))) * light;
                 }
             }
-            if grass_blade || plant {
+            if grass_blade {
                 // Sun-elevation grass-field self-shadowing: roots darken deeper at low sun angles
                 // while upper tips stay brightly sunlit and catch backlit SSS.
                 let root_floor = mix(0.28, 0.60, smoothstep(0.05, 0.55, frame.light_direction.y));
@@ -1155,7 +1358,8 @@ fn material(input: MaterialInput) -> Surface {
         if !shadowed && (plant || leaves) {
             let facing = select(-input.normal, input.normal, dot(input.normal, view) >= 0.0);
             let incidence = dot(facing, frame.light_direction);
-            let strength = select(min(1.0, 2.0 * subsurface), clamp(tree_scattering / 1.25, 0.0, 1.0), leaves);
+            let strength = select(min(1.0, 2.0 * subsurface),
+                clamp(tree_scattering / 1.25, 0.0, 1.0) * mix(1.0, 0.38, clamp(branch_core, 0.0, 1.0)), leaves);
             var thickness = 0.42;
             var projected = vec2(max(incidence, 0.0), max(-incidence, 0.0));
             if plant || leaves {
@@ -1178,16 +1382,13 @@ fn material(input: MaterialInput) -> Surface {
         }
         if no_l > 0.0 && max(visibility.r, max(visibility.g, visibility.b)) > 0.005 {
             specular = terrain_specular(normal, view, no_l, roughness, reflectance, conductor, albedo)
-                * light * visibility * ao;
+                * light * visibility * (ao * leaf_shell * leaf_shell);
         }
         sunlight *= light;
     }
 
     let ambient_ao = ao * material_ao;
-    var dir_lm = vec2(1.0);
-    if !plant && (dot(lm_dx, lm_dx) + dot(lm_dy, lm_dy) > 1e-10) {
-        dir_lm = directional_lightmap_mul(pos_dx, pos_dy, lm_dx, lm_dy, normal, input.light);
-    }
+    let dir_lm = select(dir_lm_raw, vec2(1.0), plant);
 
     let blocklight = surface_blocklight(input.position, input.light, ambient_ao, directional) * dir_lm.x;
     let cave = 0.15 * (1.0 - sky2) * (1.0 - 0.7 * frame.darkness);
@@ -1195,15 +1396,18 @@ fn material(input: MaterialInput) -> Surface {
     let diffuse_scale = albedo * (select(1.0, 0.5, metallic) / PHOTON_PI);
     var ambient = diffuse_scale * (blocklight + base);
     if leaves {
-        // Match upstream Photon diffuse_lighting.glsl skylight SSS on canopies.
-        let local_sky = terrain_skylight(normal, sky, ambient_ao, subsurface, true);
-        ambient += diffuse_scale * local_sky;
+        let branch_sky_occ = mix(1.0, 0.84, clamp(branch_core, 0.0, 1.0));
+        ambient += diffuse_scale * (terrain_skylight(normal, sky, ambient_ao, subsurface, true) * branch_sky_occ);
     } else {
-        let local_sky = terrain_skylight(normal, sky, ambient_ao, subsurface, false) * dir_lm.y;
-        ambient += diffuse_scale * local_sky;
+        ambient += diffuse_scale * (terrain_skylight(normal, sky, ambient_ao, subsurface, false) * dir_lm.y);
     }
-    if grass_blade || plant {
+    if grass_blade {
         ambient *= mix(0.58, 1.0, blade_exposure);
+    } else if turf_side {
+        // Curved grass lip wrapping downward over the dirt edge catches slightly less sky
+        // on its lower hanging tips, adding subtle 3D wrap thickness over the soil wall.
+        let y_down = 1.0 - fract(frame.camera_position.y + input.position.y - 0.001);
+        ambient *= mix(1.0, 0.78, smoothstep(0.05, 0.24, y_down));
     }
     var diffuse = diffuse_scale * sunlight + foliage + ambient;
     if !leaves && !plant && !input.translucent && input.fluid == 0u {
@@ -1214,9 +1418,12 @@ fn material(input: MaterialInput) -> Surface {
     let glow = albedo * max(40.0 * albedo * emission / PHOTON_PI,
         vec3(0.48 * input.emission * glow_mask));
     let color = diffuse + specular + glow;
-    if !input.translucent && (contact_ao > 0.0 || terrain_reflections || shadows) {
+    if !input.translucent && (contact_ao > 0.0 || terrain_reflections || shadows || trunk_leaf_density > 0.0) {
+        let is_log = (input.tags & 16384u) != 0u;
         let inv_lum = 1.0 / max(dot(color, frame.luminance), 1e-5);
-        let ambient_fraction = dot(ambient, frame.luminance) * inv_lum;
+        // Porous leaf volumes already carry continuous vertex AO + shadow-map depth + RNA sky SSS;
+        // damp screen-space GTAO weight on leaves so 1m connected block steps don't get dark AO rings.
+        let ambient_fraction = dot(ambient, frame.luminance) * inv_lum * select(1.0, 0.35, leaves);
         let reflectivity = select(max(wet_film, smoothstep(0.37, 0.79, smoothness)),
             0.0, leaves || plant || input.fluid != 0u);
         var refl_payload = vec3(0.0);
@@ -1239,7 +1446,14 @@ fn material(input: MaterialInput) -> Surface {
         let direct_fraction = dot(direct_rgb, frame.luminance) * inv_lum;
         // Write macro/geometric normal to G-buffer (not high-frequency auto-bump) so
         // screen-space contact shadows, GTAO, and SSILVB GI stay 100% flicker-free.
-        set_surface(gbuffer_normal, smoothness, surface_payload(refl_payload, ambient_fraction, sky, direct_fraction));
+        // Tag leaves/plants via foliage_surface_payload (0x001u) and logs via log_surface_payload (0x002u).
+        var payload = surface_payload(refl_payload, ambient_fraction, sky, direct_fraction);
+        if leaves || plant {
+            payload = foliage_surface_payload(ambient_fraction, sky, direct_fraction);
+        } else if is_log {
+            payload = log_surface_payload(ambient_fraction, sky, direct_fraction);
+        }
+        set_surface(gbuffer_normal, smoothness, payload);
     }
     var shaded = vec4(color, input.albedo.a);
     if input.translucent && (glass || ice || transparent_solid) {

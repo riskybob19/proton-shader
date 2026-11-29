@@ -17,28 +17,26 @@ fn aces_peak(grid: vec3<f32>, row: f32, peak: f32) -> vec3<f32> {
 }
 
 fn photon_gain(x: vec3<f32>, k: f32) -> vec3<f32> {
-    let hi = step(vec3(0.5), x);
-    let a = 0.5 * pow(max(2.0 * mix(x, 1.0 - x, hi), vec3(0.0)), vec3(k));
-    return mix(a, 1.0 - a, hi);
+    return clamp(x + (k - 1.0) * 1.85 * x * (vec3(1.0) - x) * (2.0 * x - vec3(1.0)), vec3(0.0), vec3(1.0));
 }
 
 // Upstream Photon default tonemapper: Timothy Lottes (GDC 2016) filmic curve
 // (a = 1.5 toe contrast, d = 0.91 shoulder, hdr_max = 8.0, mid_in = 0.26, mid_out = 0.32).
 fn tonemap_lottes(rgb: vec3<f32>) -> vec3<f32> {
     let c_in = max(rgb, vec3(0.0));
-    let p_a = pow(c_in, vec3(1.5));
-    let p_ad = pow(c_in, vec3(1.365));
+    let p_a = c_in * sqrt(c_in);
+    let p_ad = exp2(log2(max(c_in, vec3(1e-7))) * 1.365);
     return p_a / (p_ad * 1.312060 + 0.205606);
 }
 
+// Returns perceptual gamma-2 encoded output directly to avoid square -> sqrt round-trip in tonemap().
 fn photon_grade_output(rgb: vec3<f32>) -> vec3<f32> {
     let p = sqrt(clamp(rgb, vec3(0.0), vec3(1.0)));
     // Subtle teal saturation lift (upstream Photon GRADE_TEAL_SAT_BOOST = 0.10) + S-curve gain(1.06).
     let luma = dot(p, frame.luminance);
     let teal_weight = clamp((min(p.g, p.b) - p.r) * 3.0, 0.0, 1.0);
     let boosted = clamp(mix(vec3(luma), p, 1.0 + 0.12 * teal_weight), vec3(0.0), vec3(1.0));
-    let curved = photon_gain(boosted, 1.06);
-    return curved * curved;
+    return photon_gain(boosted, 1.06);
 }
 
 // White-preserving painterly RDR2 film-stock matrix (column-major; each row sums to 1.0):
@@ -64,14 +62,16 @@ fn rdr2_pre_grade(rgb: vec3<f32>) -> vec3<f32> {
 // RDR2 filmic curve in Rec.2020: rich velvety toe with creamy rolled-off highlights.
 fn tonemap_rdr2_filmic(rgb: vec3<f32>) -> vec3<f32> {
     let c_in = max(rgb, vec3(0.0));
-    let p_a = pow(c_in, vec3(1.42));
-    let p_ad = pow(c_in, vec3(1.315));
+    let lc = log2(max(c_in, vec3(1e-7)));
+    let p_a = exp2(lc * 1.42);
+    let p_ad = exp2(lc * 1.315);
     return p_a / (p_ad * 1.245 + 0.215);
 }
 
 // Kodak 2383 print-film split-tone & painterly green restraint (RDR2 palette):
 // cool slate-blue shadows, warm cream-amber highlights (boosted during golden hour),
 // velvety lifted black toe, and restrained neon-green foliage saturation.
+// Returns gamma-2 directly to avoid a redundant square -> sqrt round-trip in tonemap().
 fn rdr2_grade_output(rgb: vec3<f32>) -> vec3<f32> {
     var p = sqrt(clamp(rgb, vec3(0.0), vec3(1.0)));
     let luma = dot(p, frame.luminance);
@@ -95,8 +95,7 @@ fn rdr2_grade_output(rgb: vec3<f32>) -> vec3<f32> {
     // Subtle filmic S-curve + velvety lifted black toe so forest shadows stay rich, never crushed.
     p = clamp(p, vec3(0.0), vec3(1.0));
     let curved = photon_gain(p, 1.08);
-    let lifted = mix(vec3(0.004), vec3(1.0), curved);
-    return lifted * lifted;
+    return mix(vec3(0.004), vec3(1.0), curved);
 }
 
 fn tonemap(input: TonemapInput) -> vec3<f32> {
@@ -125,21 +124,27 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
     }
     let peak = clamp(frame.headroom, 1.0, 10.0);
     if peak <= 1.0 {
-        // Triangular-PDF IGN dithering eliminates 8-bit banding in dark caves and twilight skies.
+        // Triangular-PDF IGN dithering applied in perceptual (sRGB-like) space before squaring
+        // back to linear: guarantees exact +/-0.5 LSB on 8-bit sRGB output without amplifying
+        // into +/-20/255 crawling flicker on dark cloud bellies, caves, and twilight skies!
         let px = floor(input.uv * frame.resolution);
         let n1 = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715)))
             + f32(frame.frame_index & 15u) * 0.61803399);
         let n2 = fract(n1 * 1.61803399 + 0.3719);
-        let dither = (n1 + n2 - 1.0) * (0.75 / 255.0);
+        let dither = (n1 + n2 - 1.0) * (0.5 / 255.0);
+        var out_g2: vec3<f32>;
         if rdr2 {
             let rec2020 = max(REC709_TO_REC2020 * (graded * 0.86), vec3(0.0));
             let mapped = clamp(REC2020_TO_REC709 * tonemap_rdr2_filmic(rec2020), vec3(0.0), vec3(1.0));
-            return clamp(rdr2_grade_output(mapped) + vec3(dither), vec3(0.0), vec3(1.0));
+            out_g2 = rdr2_grade_output(mapped);
+        } else {
+            // Match upstream Photon c19_color_grading: Rec.2020 grade_input(0.83) -> tonemap_lottes -> Rec.709 -> grade_output.
+            let rec2020 = max(REC709_TO_REC2020 * (graded * 0.83), vec3(0.0));
+            let mapped = clamp(REC2020_TO_REC709 * tonemap_lottes(rec2020), vec3(0.0), vec3(1.0));
+            out_g2 = photon_grade_output(mapped);
         }
-        // Match upstream Photon c19_color_grading: Rec.2020 grade_input(0.83) -> tonemap_lottes -> Rec.709 -> grade_output.
-        let rec2020 = max(REC709_TO_REC2020 * (graded * 0.83), vec3(0.0));
-        let mapped = clamp(REC2020_TO_REC709 * tonemap_lottes(rec2020), vec3(0.0), vec3(1.0));
-        return clamp(photon_grade_output(mapped) + vec3(dither), vec3(0.0), vec3(1.0));
+        let dithered_g = clamp(out_g2 + vec3(dither), vec3(0.0), vec3(1.0));
+        return dithered_g * dithered_g;
     }
     // HDR display path: OpenColorIO ACES 2 output transforms.
     let highlight_gain = 1.0 + 0.189207 * smoothstep(0.55, 2.0, y);

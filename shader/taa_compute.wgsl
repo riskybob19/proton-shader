@@ -128,9 +128,9 @@ fn taa_closest_depth(pixel: vec2<i32>, local_xy: vec2<i32>, size: vec2<i32>, cen
 }
 
 fn taa_resolve(pixel: vec2<i32>, local_xy: vec2<i32>, size: vec2<i32>, uv: vec2<f32>, depth: f32,
-    center_pos: vec3<f32>, current: vec3<f32>) -> vec3<f32> {
+    center_pos: vec3<f32>, c_e: vec3<f32>) -> vec3<f32> {
     if !temporal_aa || frame.delta_time <= 0.0 || frame.delta_time > 0.16 {
-        return current;
+        return textureLoad(taa_current, pixel, 0).rgb;
     }
 
     // Closest-depth velocity dilation for crisp moving terrain silhouettes.
@@ -147,41 +147,36 @@ fn taa_resolve(pixel: vec2<i32>, local_xy: vec2<i32>, size: vec2<i32>, uv: vec2<
     let old_pos = pos + frame.camera_motion;
     let clip = frame.previous_view_projection * select(vec4(old_pos, 1.0), vec4(pos, 0.0), sky);
     if clip.w <= 0.0 || any(abs(clip.xy) >= vec2(clip.w)) {
-        return current;
+        return textureLoad(taa_current, pixel, 0).rgb;
     }
     let old_uv = 0.5 + clip.xy / clip.w * vec2(0.5, -0.5);
     let velocity = closest.xy - old_uv;
     let prev_uv = uv - velocity;
     if any(prev_uv <= vec2(0.0)) || any(prev_uv >= vec2(1.0)) {
-        return current;
+        return textureLoad(taa_current, pixel, 0).rgb;
     }
 
     // Depth disocclusion check against stored history distance.
-    // On sky pixels, any previous foreground/terrain sample in the 2x2 reprojection
-    // footprint is an immediate disocclusion (even when motion_px == 0 during pure
-    // translation/flying), completely eliminating foreground ghosting on blue sky.
+    // Reuse the full vec4 texel on stationary pixels (eliminates a second 16.6 MB/frame fetch!).
     let res = vec2<f32>(size);
     let motion_px = length(velocity * res);
     let expected = length(old_pos);
     let nearest = clamp(vec2<i32>(prev_uv * res), vec2(0), size - 1);
-    let last_depth = textureLoad(taa_history_previous, nearest, 0).a;
+    let last_sample = textureLoad(taa_history_previous, nearest, 0);
+    let last_depth = last_sample.a;
     if sky {
         if last_depth >= 0.0 {
-            return current;
+            return textureLoad(taa_current, pixel, 0).rgb;
         }
-        // During fast camera panning or flight, skip TAA history completely on sky pixels:
-        // cloud_environment_map already accumulates in rotation-invariant world panorama
-        // space, so dropping TAA history here eliminates sky/cloud panning ghosts cleanly.
+        // Sky keep is clamped to 0.0 once motion_px >= 2.5 or camera_motion >= 0.18 (see below),
+        // so early-return immediately before extra texture loads + Catmull-Rom + 18-DOP!
         if motion_px >= 2.5 || length(frame.camera_motion) >= 0.18 {
-            return current;
+            return textureLoad(taa_current, pixel, 0).rgb;
         }
-        let p0 = clamp(vec2<i32>(floor(prev_uv * res - 0.5)), vec2(0), size - 2);
-        let d00 = textureLoad(taa_history_previous, p0, 0).a;
-        let d10 = textureLoad(taa_history_previous, p0 + vec2(1, 0), 0).a;
-        let d01 = textureLoad(taa_history_previous, p0 + vec2(0, 1), 0).a;
-        let d11 = textureLoad(taa_history_previous, p0 + vec2(1, 1), 0).a;
-        if d00 >= 0.0 || d10 >= 0.0 || d01 >= 0.0 || d11 >= 0.0 {
-            return current;
+        // 1 hardware textureGather checks all 4 alpha depths of the 2x2 reprojection footprint.
+        let dg = textureGather(3, taa_history_previous, linear_sampler, prev_uv);
+        if any(dg >= vec4(0.0)) {
+            return textureLoad(taa_current, pixel, 0).rgb;
         }
     }
     let depth_ok = select(
@@ -193,23 +188,38 @@ fn taa_resolve(pixel: vec2<i32>, local_xy: vec2<i32>, size: vec2<i32>, uv: vec2<
     if disocc_keep <= 0.001 {
         // Decima / SMAA-T2x hybrid fallback: apply conservative spatial edge AA on
         // newly disoccluded pixels so fast panning never exposes raw jagged edges.
-        return spatial_aa_resolve(pixel, size, uv, current);
+        let cur_raw = textureLoad(taa_current, pixel, 0).rgb;
+        return spatial_aa_resolve(pixel, size, uv, cur_raw);
     }
 
-    // 5-tap Catmull-Rom reprojection (sharp) on moving terrain; use 1-tap bilinear on
-    // stationary pixels and validated sky pixels (whose 2x2 footprint is proven 100% sky,
-    // avoiding 4x4 Catmull-Rom ringing/bleed from nearby trees or mountains).
+    // 5-tap Catmull-Rom reprojection (sharp) on moving terrain AND interior open sky
+    // (eliminates recursive 1-tap bilinear walking/view-bob blur on clouds!).
+    // Only fall back to 1-tap bilinear within 2px of a terrain silhouette so trees/mountains
+    // never bleed negative Catmull-Rom lobes onto blue sky.
     var history: vec3<f32>;
-    if sky || motion_px < 0.08 {
+    if motion_px < 0.01 {
+        history = max(last_sample.rgb, vec3(0.0));
+    } else if motion_px < 0.08 {
         history = max(textureSampleLevel(taa_history_previous, linear_sampler, prev_uv, 0.0).rgb, vec3(0.0));
+    } else if sky {
+        let max_px = size - 1;
+        let s_l = textureLoad(taa_history_previous, clamp(nearest + vec2(-2, 0), vec2(0), max_px), 0).a;
+        let s_r = textureLoad(taa_history_previous, clamp(nearest + vec2(2, 0), vec2(0), max_px), 0).a;
+        let s_d = textureLoad(taa_history_previous, clamp(nearest + vec2(0, -2), vec2(0), max_px), 0).a;
+        let s_u = textureLoad(taa_history_previous, clamp(nearest + vec2(0, 2), vec2(0), max_px), 0).a;
+        if s_l < 0.0 && s_r < 0.0 && s_d < 0.0 && s_u < 0.0 {
+            history = catmull_rom_taa_history(prev_uv, size);
+        } else {
+            history = max(textureSampleLevel(taa_history_previous, linear_sampler, prev_uv, 0.0).rgb, vec3(0.0));
+        }
     } else {
         history = catmull_rom_taa_history(prev_uv, size);
     }
-    let current_tm = taa_reinhard(current);
+    // Reconstruct Reinhard-compressed current color directly from SMEM c_e (zero extra VRAM load!).
+    let current_tm = max(taa_ycocg_to_rgb(c_e), vec3(0.0));
     var history_tm = taa_reinhard(history);
 
     // 3x3 YCoCg neighborhood 18-DOP polytope hull + variance clipping (from shared memory, unrolled).
-    let c_e = taa_tile_ycocg[taa_tile_idx(local_xy.x, local_xy.y)];
     let c_n = taa_tile_ycocg[taa_tile_idx(local_xy.x, local_xy.y - 1)];
     let c_w = taa_tile_ycocg[taa_tile_idx(local_xy.x - 1, local_xy.y)];
     let c_ea = taa_tile_ycocg[taa_tile_idx(local_xy.x + 1, local_xy.y)];
@@ -286,7 +296,8 @@ fn taa_resolve(pixel: vec2<i32>, local_xy: vec2<i32>, size: vec2<i32>, uv: vec2<
     let pixel_offset = 1.0 - abs(2.0 * fract(res * prev_uv) - 1.0);
     var subpix_clarity = 1.0;
     if motion_px >= 0.08 {
-        subpix_clarity = pow(max(pixel_offset.x * pixel_offset.y, 0.0), 0.675);
+        let po = max(pixel_offset.x * pixel_offset.y, 0.0);
+        subpix_clarity = sqrt(po) * (0.65 + 0.35 * po);
     }
     let offcenter = mix(subpix_clarity * 0.25 + 0.75, subpix_clarity * 0.42 + 0.58, motion_tighten);
     let base_alpha = mix(0.14, 0.08, distance_factor);
@@ -300,7 +311,8 @@ fn taa_resolve(pixel: vec2<i32>, local_xy: vec2<i32>, size: vec2<i32>, uv: vec2<
 
     var cur_for_blend = current_tm;
     if spatial_aa && (disocc_keep < 0.70 || motion_px > 2.5) {
-        let sa_rgb = taa_reinhard(spatial_aa_resolve(pixel, size, uv, current));
+        let cur_raw = textureLoad(taa_current, pixel, 0).rgb;
+        let sa_rgb = taa_reinhard(spatial_aa_resolve(pixel, size, uv, cur_raw));
         let sa_w = clamp(max(1.0 - disocc_keep, smoothstep(2.5, 9.0, motion_px) * 0.65), 0.0, 1.0);
         cur_for_blend = mix(current_tm, sa_rgb, sa_w);
     }
@@ -327,13 +339,15 @@ fn compute(input: ComputeInput) {
 
     if !input.in_bounds || any(pixel >= size) { return; }
     let uv = (vec2<f32>(pixel) + 0.5) / vec2<f32>(size);
-    let color = textureLoad(taa_current, pixel, 0).rgb;
     if !temporal_aa {
+        let color = textureLoad(taa_current, pixel, 0).rgb;
         let resolved = spatial_aa_resolve(pixel, size, uv, color);
         textureStore(taa_history, pixel, vec4(resolved, -1.0));
         return;
     }
-    let depth = taa_tile_depth[taa_tile_idx(local_xy.x, local_xy.y)];
+    let center_idx = taa_tile_idx(local_xy.x, local_xy.y);
+    let depth = taa_tile_depth[center_idx];
+    let c_e = taa_tile_ycocg[center_idx];
     let sky = depth <= 0.0;
     var position = vec3(0.0);
     var stored_dist = -1.0;
@@ -341,6 +355,6 @@ fn compute(input: ComputeInput) {
         position = view_position(uv, depth);
         stored_dist = min(length(position), 65504.0);
     }
-    let resolved = taa_resolve(pixel, local_xy, size, uv, depth, position, color);
+    let resolved = taa_resolve(pixel, local_xy, size, uv, depth, position, c_e);
     textureStore(taa_history, pixel, vec4(resolved, stored_dist));
 }
