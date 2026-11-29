@@ -317,17 +317,18 @@ fn resolve_reflection_workgroup(cell: vec2<i32>, local_xy: vec2<i32>, in_bounds:
         uv = (vec2<f32>(cell) + 0.5) / size_f;
         let depth = depth_at(uv);
         if depth > 0.0 {
-            position = view_position(uv, depth);
-            distance = min(length(position), 2500.0);
-            if distance > 0.02 {
-                let scene_size = vec2<f32>(textureDimensions(scene_depth));
-                let texel = clamp(vec2<i32>(uv * scene_size), vec2(0), vec2<i32>(scene_size) - 1);
-                let surface = surface_at(texel);
-                if surface.present && !surface_is_lava(u32(surface.data)) {
-                    let packed = u32(surface.data);
-                    let fog = vanilla_fog(position);
-                    let reflectance = surface_reflectance(packed);
-                    if fog < 1.0 && max(reflectance.r, max(reflectance.g, reflectance.b)) > 0.008 {
+            // Check surface_data & reflectance BEFORE view_position() (mat4*vec4 + length) and
+            // vanilla_fog() so non-reflective dirt/grass/stone/dry-sand pixels bail immediately!
+            let scene_size = vec2<f32>(textureDimensions(scene_depth));
+            let texel = clamp(vec2<i32>(uv * scene_size), vec2(0), vec2<i32>(scene_size) - 1);
+            let surface = surface_at(texel);
+            if surface.present && !surface_is_lava(u32(surface.data)) {
+                let packed = u32(surface.data);
+                let reflectance = surface_reflectance(packed);
+                if max(reflectance.r, max(reflectance.g, reflectance.b)) > 0.008 {
+                    position = view_position(uv, depth);
+                    distance = min(length(position), 2500.0);
+                    if distance > 0.02 && vanilla_fog(position) < 1.0 {
                         valid = true;
                         normal = surface.normal;
                         roughness = 1.0 - surface.smoothness;

@@ -1,7 +1,7 @@
 override native_water_mirror: bool = false;
 
 // The sky stage runs without terrain shadow bindings.
-fn fog_shadow(_position: vec3<f32>) -> vec3<f32> {
+fn fog_shadow(_position: vec3<f32>, _jitter: f32) -> vec3<f32> {
     return vec3(1.0);
 }
 
@@ -73,12 +73,6 @@ fn sky(input: SkyInput) -> vec4<f32> {
             let cloud_distance = textureLoad(cloud_aux, cell, 0).r;
             let visible_distance = mix(cloud_distance, 2600.0, smoothstep(0.90, 1.0, cloud_a));
             extra_glow += rainbow_color(ray, visible_distance) * (1.0 - below_fade);
-        }
-        // Localized 3D in-cloud sheet lightning evaluated at full framerate (zero cloud-history stutter).
-        let flash = storm_flash();
-        if flash > 0.001 {
-            let strike_align = pow(clamp(dot(ray, storm_flash_dir()), 0.0, 1.0), 6.0);
-            extra_glow += vec3(0.62, 0.78, 1.15) * (flash * strike_align * (1.0 - cloud_a) * 1.9);
         }
     }
     var sky_color = bg_sky * cloud_a + cloud_rgb + extra_glow;

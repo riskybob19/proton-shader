@@ -9,5 +9,6 @@ fn post(input: PostInput) -> vec4<f32> {
     let ray = position / max(ray_length, 1e-6);
     let pixel = floor(input.uv * frame.resolution * 0.5);
     let fog = fog_at(ray, depth, distance, pixel);
-    return vec4(fog.scattering, 1.0);
+    let mean_trans = clamp(dot(fog.transmittance, vec3(0.333333)), 0.0, 1.0);
+    return vec4(fog.scattering, mean_trans);
 }

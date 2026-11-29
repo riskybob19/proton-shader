@@ -1,5 +1,5 @@
 override cloud_history: bool = true;
-override full_res_clouds: bool = false;
+override full_res_clouds: bool = true;
 
 // 4x4 Bayer order (0..15): schedule for >1024x640 buffers (including full_res_clouds=1 at 1080p).
 fn screen_cloud_bayer4(p: vec2<u32>) -> u32 {
@@ -68,8 +68,8 @@ fn is_cloud_native_u32(raw_u32: u32) -> bool {
 //   bits [0..15]  = hit distance in 0.25 m steps (0..16,383.75 m)
 //   bits [16..19] = cloud layer (0..15)
 //   bits [20..27] = temporal convergence age (0 = bilinear disocclusion fill, 1..16 = native hits)
-fn load_prev_cloud_meta(px: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
-    if !full_res_clouds {
+fn load_prev_cloud_meta(px: vec2<i32>, size: vec2<i32>, use_full: bool) -> vec3<f32> {
+    if !use_full {
         let clamped = clamp(px, vec2(0), size - 1);
         let raw = textureLoad(cloud_screen_history_previous, clamped + vec2(size.x, 0), 0).x;
         let dist = f32(raw & 0xFFFFu) * 0.25;
@@ -88,8 +88,8 @@ fn load_prev_cloud_meta(px: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
     return vec3(0.0, 0.0, 4.0);
 }
 
-fn store_cloud_meta(px: vec2<i32>, size: vec2<i32>, dist: f32, layer: f32, age: f32) {
-    if !full_res_clouds {
+fn store_cloud_meta(px: vec2<i32>, size: vec2<i32>, dist: f32, layer: f32, age: f32, use_full: bool) {
+    if !use_full {
         let d_q = u32(clamp(dist * 4.0, 0.0, 65535.0));
         let l_q = u32(clamp(round(layer), 0.0, 15.0));
         let a_q = u32(clamp(round(age), 0.0, 255.0));
@@ -199,7 +199,8 @@ fn pano_cloud_fallback(ray: vec3<f32>) -> vec4<f32> {
 // 1-load stationary copy path for converged non-traced pixels.
 fn compute(input: ComputeInput) {
     let tex_size = vec2<i32>(textureDimensions(cloud_screen_history));
-    let size = select(max(tex_size / 2, vec2(1)), tex_size, full_res_clouds);
+    let use_full = use_full_res_clouds(full_res_clouds, tex_size);
+    let size = select(max(tex_size / 2, vec2(1)), tex_size, use_full);
     let pixel = vec2<i32>(input.cell.xy);
     if !input.in_bounds || any(pixel >= size) {
         return;
@@ -208,13 +209,13 @@ fn compute(input: ComputeInput) {
     let active_clouds = frame.dimension == 0 && frame.eye_in < 2u && volumetric_clouds && cloud_cover > 0.0;
     if !active_clouds {
         textureStore(cloud_screen_history, pixel, pack_screen_cloud(vec4(0.0, 0.0, 0.0, 1.0), true));
-        store_cloud_meta(pixel, size, 0.0, 0.0, 0.0);
+        store_cloud_meta(pixel, size, 0.0, 0.0, 0.0, use_full);
         return;
     }
 
     let full_size = vec2<i32>(textureDimensions(scene_depth));
     var depth: f32;
-    if full_res_clouds {
+    if use_full {
         depth = textureLoad(scene_depth, min(pixel, full_size - 1), 0);
     } else {
         let full_base = min(pixel * 2, full_size - 1);
@@ -226,13 +227,24 @@ fn compute(input: ComputeInput) {
         depth = min(min(d00, d10), min(d01, d11));
     }
 
+    let eye_y = frame.camera_position.y;
+    let above_clouds = eye_y >= CLOUD_BASE - 8.0;
+    // Fast pre-matrix terrain early-out (~50-65% of pixels): when below the cloud deck and
+    // conservative linear depth cannot possibly reach CLOUD_BASE even looking straight up,
+    // skip sky_world_ray(), view_position(), and metadata stores entirely!
+    if depth > 0.0 && !above_clouds {
+        let approx_z = linear_z(depth);
+        if eye_y + approx_z * 1.25 < CLOUD_BASE - 2.0 {
+            textureStore(cloud_screen_history, pixel, vec4<u32>(0u));
+            return;
+        }
+    }
+
     let res = vec2<f32>(size);
     let uv = (vec2<f32>(pixel) + 0.5) / res;
     let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let ray = sky_world_ray(ndc);
 
-    let eye_y = frame.camera_position.y;
-    let above_clouds = eye_y >= CLOUD_BASE - 8.0;
     var max_dist = 12000.0;
     var terrain_in_cloud = false;
     if depth > 0.0 {
@@ -242,7 +254,6 @@ fn compute(input: ComputeInput) {
             let end_y = eye_y + ray.y * terrain_dist + terrain_dist * terrain_dist * (0.5 / CLOUD_PLANET_RADIUS);
             if max(eye_y, end_y) < CLOUD_BASE - 0.5 {
                 textureStore(cloud_screen_history, pixel, vec4<u32>(0u));
-                store_cloud_meta(pixel, size, 0.0, 0.0, 0.0);
                 return;
             }
         }
@@ -251,7 +262,7 @@ fn compute(input: ComputeInput) {
 
     if !above_clouds && ray.y < -0.075 {
         textureStore(cloud_screen_history, pixel, pack_screen_cloud(vec4(0.0, 0.0, 0.0, 1.0), true));
-        store_cloud_meta(pixel, size, 0.0, 0.0, 0.0);
+        store_cloud_meta(pixel, size, 0.0, 0.0, 0.0, use_full);
         return;
     }
 
@@ -263,13 +274,11 @@ fn compute(input: ComputeInput) {
             let near_empty_skin = shell.x <= 0.0 && (shell.y <= 3.0 || (eye_y < CLOUD_BASE + 3.5 && ray.y < -0.04));
             if max_dist <= shell.x + 1.0 || near_empty_skin {
                 textureStore(cloud_screen_history, pixel, vec4<u32>(0u));
-                store_cloud_meta(pixel, size, 0.0, 0.0, 0.0);
                 return;
             }
             terrain_in_cloud = max_dist < shell.y - 2.0;
         } else if eye_y + max(ray.y, 0.0) * max_dist < MID_CLOUD_BASE - 1.0 && eye_y < MID_CLOUD_BASE {
             textureStore(cloud_screen_history, pixel, vec4<u32>(0u));
-            store_cloud_meta(pixel, size, 0.0, 0.0, 0.0);
             return;
         }
     }
@@ -290,7 +299,7 @@ fn compute(input: ComputeInput) {
     let teleport = motion_len >= 4.0;
     let refresh_ttl = textureLoad(cloud_aux, NVDF_REFRESH_PIXEL, 0).x;
     let flush_all = refresh_ttl > 14.0;
-    let inv_res_scale = select(1.0, 0.5, full_res_clouds);
+    let inv_res_scale = select(1.0, 0.5, use_full);
 
     // Analytic shell fallback distance (used for cold starts and camera translation parallax).
     var fallback_d = 0.0;
@@ -333,7 +342,7 @@ fn compute(input: ComputeInput) {
                 let rot_uv = 0.5 + (rot_clip.xy / rot_clip.w) * vec2(0.5, -0.5);
                 if all(rot_uv >= vec2(0.0)) && all(rot_uv <= vec2(1.0)) {
                     let seed_px = clamp(vec2<i32>(rot_uv * res), vec2(0), size - 1);
-                    let prev_m = load_prev_cloud_meta(seed_px, size);
+                    let prev_m = load_prev_cloud_meta(seed_px, size, use_full);
                     if prev_m.x > 1.0 {
                         d_hit = max(prev_m.x, 18.0);
                         kind = u32(round(prev_m.y));
@@ -379,7 +388,7 @@ fn compute(input: ComputeInput) {
             let prev_native = is_cloud_native_u32(prev_u32);
             if prev_native {
                 textureStore(cloud_screen_history, pixel, vec4<u32>(prev_u32, 0u, 0u, 0u));
-                if !full_res_clouds {
+                if !use_full {
                     let prev_m_u32 = textureLoad(cloud_screen_history_previous, pixel + vec2(size.x, 0), 0).x;
                     textureStore(cloud_screen_history, pixel + vec2(size.x, 0), vec4<u32>(prev_m_u32, 0u, 0u, 0u));
                 }
@@ -393,11 +402,11 @@ fn compute(input: ComputeInput) {
                 let prev_lin = unpack_screen_cloud_raw(unpack4x8unorm(prev_u32));
                 let refined = mix(prev_lin, fill.color, 0.22);
                 textureStore(cloud_screen_history, pixel, pack_screen_cloud(refined, false));
-                store_cloud_meta(pixel, size, fill.dist, fill.layer, 0.0);
+                store_cloud_meta(pixel, size, fill.dist, fill.layer, 0.0, use_full);
                 return;
             }
             textureStore(cloud_screen_history, pixel, vec4<u32>(prev_u32, 0u, 0u, 0u));
-            store_cloud_meta(pixel, size, d_hit, f32(kind), 0.0);
+            store_cloud_meta(pixel, size, d_hit, f32(kind), 0.0, use_full);
             return;
         }
         disoccluded = true;
@@ -434,8 +443,8 @@ fn compute(input: ComputeInput) {
             // would spread is_native=false into already-converged clouds during gentle camera motion).
             history_native = is_cloud_native_u32(nearest_u32);
 
-            if !full_res_clouds {
-                history_meta = load_prev_cloud_meta(nearest_px, size);
+            if !use_full {
+                history_meta = load_prev_cloud_meta(nearest_px, size, use_full);
             } else {
                 history_meta = vec3(d_hit, f32(kind), select(0.0, 8.0, history_native));
             }
@@ -462,11 +471,11 @@ fn compute(input: ComputeInput) {
             let fill = sample_dense_trace_bilinear(pixel, size, stride, bayer_off);
             if fill.valid {
                 textureStore(cloud_screen_history, pixel, pack_screen_cloud(fill.color, false));
-                store_cloud_meta(pixel, size, fill.dist, fill.layer, 0.0);
+                store_cloud_meta(pixel, size, fill.dist, fill.layer, 0.0, use_full);
             } else {
                 let pano = pano_cloud_fallback(ray);
                 textureStore(cloud_screen_history, pixel, pack_screen_cloud(pano, false));
-                store_cloud_meta(pixel, size, select(0.0, fallback_d, pano.a < 0.995), f32(fallback_kind), 0.0);
+                store_cloud_meta(pixel, size, select(0.0, fallback_d, pano.a < 0.995), f32(fallback_kind), 0.0, use_full);
             }
         } else {
             if !history_native {
@@ -474,12 +483,12 @@ fn compute(input: ComputeInput) {
                 if fill.valid {
                     let blended = mix(history, fill.color, 0.25);
                     textureStore(cloud_screen_history, pixel, pack_screen_cloud(blended, false));
-                    store_cloud_meta(pixel, size, fill.dist, fill.layer, 0.0);
+                    store_cloud_meta(pixel, size, fill.dist, fill.layer, 0.0, use_full);
                     return;
                 }
             }
             textureStore(cloud_screen_history, pixel, pack_screen_cloud_u32(history_raw, history_native));
-            store_cloud_meta(pixel, size, history_meta.x, history_meta.y, history_meta.z);
+            store_cloud_meta(pixel, size, history_meta.x, history_meta.y, history_meta.z, use_full);
         }
         return;
     }
@@ -524,14 +533,14 @@ fn compute(input: ComputeInput) {
     let prev_age = history_meta.z;
     if disoccluded || !cloud_history {
         textureStore(cloud_screen_history, pixel, pack_screen_cloud_dithered(fresh, dither, true));
-        store_cloud_meta(pixel, size, fresh_dist, fresh_layer, 1.0);
+        store_cloud_meta(pixel, size, fresh_dist, fresh_layer, 1.0, use_full);
         return;
     }
     if !history_native || prev_age < 0.5 {
         let agree = 1.0 - smoothstep(0.14, 0.30, abs(fresh.a - history.a));
         let seeded = max(mix(fresh, history, 0.32 * agree), vec4(0.0));
         textureStore(cloud_screen_history, pixel, pack_screen_cloud_dithered(seeded, dither, true));
-        store_cloud_meta(pixel, size, fresh_dist, fresh_layer, 1.0);
+        store_cloud_meta(pixel, size, fresh_dist, fresh_layer, 1.0, use_full);
         return;
     }
 
@@ -595,5 +604,5 @@ fn compute(input: ComputeInput) {
     let depth_blend = select(0.0, blend_w * 0.65, fresh_dist > 1.0 && history_meta.x > 1.0);
     let out_dist = mix(fresh_dist, history_meta.x, depth_blend);
     let out_layer = select(fresh_layer, history_meta.y, depth_blend > 0.5 && abs(fresh_dist - history_meta.x) < 120.0);
-    store_cloud_meta(pixel, size, out_dist, out_layer, next_age);
+    store_cloud_meta(pixel, size, out_dist, out_layer, next_age, use_full);
 }

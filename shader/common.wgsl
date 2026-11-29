@@ -102,6 +102,12 @@ fn cloud_hash(cell: vec2<i32>) -> f32 {
 const CLOUD_BASE: f32 = 183.0;
 const CLOUD_TOP: f32 = 423.0;
 
+// Auto-cap full-resolution screen-space clouds to 0.5x on high-DPI (>2.6M px: 1440p/Retina/4K)
+// buffers, where 0.5x is already >= 1280x720..1920x1080 and cuts cloud resolve bandwidth by ~4x.
+fn use_full_res_clouds(full_res_opt: bool, tex_size: vec2<i32>) -> bool {
+    return full_res_opt && (f32(tex_size.x) * f32(tex_size.y) <= 2600000.0);
+}
+
 fn cloud_noise(position: vec2<f32>) -> vec3<f32> {
     let cell = vec2<i32>(floor(position));
     let f = fract(position);
@@ -216,8 +222,6 @@ override underwater_fog: bool = true;
 override wave_strength: f32 = 0.5;
 override water_caustics: bool = true;
 override biome_water_tint: bool = true;
-override ssilvb_gi: bool = true;
-override gi_rsm_bounce: bool = true;
 
 fn use_underwater_fog() -> bool {
     return underwater_fog && frame.dimension == 0 && frame.eye_in == 1u

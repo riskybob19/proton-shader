@@ -669,42 +669,6 @@ fn cloud_aerial(color: vec3<f32>, transmittance: f32, ray: vec3<f32>, distance: 
     return mix(rain_sky * (1.0 - transmittance), color, air);
 }
 
-// Deterministic 3D cloud-internal lightning emitter (Nubis3 Burning Shores superstorm style):
-// returns vec4(world_x, world_y, world_z, flash_intensity) for emitter slot `idx`.
-fn storm_internal_lightning(idx: u32) -> vec4<f32> {
-    if !volumetric_clouds || cloud_cover <= 0.05 {
-        return vec4(0.0);
-    }
-    let thunder_amt = max(frame.thunder, smoothstep(0.02, 0.45, storm_flash()));
-    if thunder_amt <= 0.02 {
-        return vec4(0.0);
-    }
-    let period = select(4.7, 6.3, idx == 1u);
-    let t_shifted = frame.time + select(0.0, 2.4, idx == 1u);
-    let epoch = floor(t_shifted / period);
-    let phase = fract(t_shifted / period);
-    // Sharp natural double-stroke discharge envelope (~0.35s active per cycle).
-    let pulse1 = exp(-phase * 28.0) * smoothstep(0.0, 0.006, phase);
-    let pulse2 = 0.72 * exp(-max(phase - 0.045, 0.0) * 34.0) * smoothstep(0.042, 0.050, phase);
-    let env = (pulse1 + pulse2) * smoothstep(0.04, 0.45, thunder_amt);
-    // Also surge on actual Minecraft lightning strikes (storm_flash).
-    let live_boost = storm_flash() * select(1.4, 0.85, idx == 1u);
-    let intensity = clamp(env * 1.15 + live_boost, 0.0, 2.2);
-    if intensity <= 0.01 {
-        return vec4(0.0);
-    }
-    let seed = vec2<i32>(i32(epoch) + i32(idx) * 37, i32(idx) * 113 + 7);
-    let h0 = cloud_hash(seed);
-    let h1 = cloud_hash(seed + vec2(19, 43));
-    let h2 = cloud_hash(seed + vec2(71, 11));
-    let ang = h0 * TAU;
-    let rad = mix(380.0, 1450.0, h1);
-    let snap_cam = floor(frame.camera_position.xz * (1.0 / 1024.0)) * 1024.0 + vec2(512.0);
-    let pos_xz = snap_cam + vec2(cos(ang), sin(ang)) * rad;
-    let pos_y = mix(CLOUD_BASE + 55.0, CLOUD_BASE + 165.0, h2);
-    return vec4(pos_xz.x, pos_y, pos_xz.y, intensity);
-}
-
 fn nubis_layer_march(aux_tex: texture_2d<f32>, ray: vec3<f32>, limit: f32, steps_top: u32, jitter: f32,
     noise_jitter: f32, layer: CloudLayerSettings, sun: vec3<f32>, ambient: vec3<f32>, haze: vec3<f32>,
     terrain_clipped: bool, fast_terrain: bool) -> CloudResult {
@@ -783,20 +747,10 @@ fn nubis_layer_march(aux_tex: texture_2d<f32>, ray: vec3<f32>, limit: f32, steps
     let amb_bot = ambient * (gnd_tint * mix(0.92, 1.18, clamp(gnd_luma, 0.0, 1.0)))
         + sun * (gnd_alb * (0.32 * max(light.y, 0.0)));
 
-    // Localized 3D cloud-internal lightning emitters (main convective deck only; zero cost in clear weather).
-    var bolt0 = vec4(0.0);
-    var bolt1 = vec4(0.0);
-    if layer.kind == 0u && !blocky_clouds {
-        bolt0 = storm_internal_lightning(0u);
-        bolt1 = storm_internal_lightning(1u);
-    }
-    let has_bolts = bolt0.w > 0.01 || bolt1.w > 0.01;
-
     var result = CloudResult(vec3(0.0), 1.0, 0.0, layer.kind);
     var weight_sum = 0.0;
     var energy_sun = 0.0;
     var energy_amb = vec3(0.0);
-    var energy_bolt = vec3(0.0);
     const MIN_TRANSMITTANCE: f32 = 0.08;
 
     var hit_surface = false;
@@ -957,21 +911,6 @@ fn nubis_layer_march(aux_tex: texture_2d<f32>, ray: vec3<f32>, limit: f32, steps
             energy_sun += result.transmittance * sc_step.x;
             energy_amb += result.transmittance * sc_step.y * amb_tint * mix(0.62, 1.22, dp_ambient);
 
-            // Localized 3D cloud-internal lightning caverns during thunderstorms.
-            if has_bolts && layer.kind == 0u {
-                var bolt_glow = 0.0;
-                if bolt0.w > 0.01 {
-                    let d0 = length(world - bolt0.xyz);
-                    bolt_glow += bolt0.w * exp(-d0 * 0.0034) * (0.35 + 0.65 * dp_ambient);
-                }
-                if bolt1.w > 0.01 {
-                    let d1 = length(world - bolt1.xyz);
-                    bolt_glow += bolt1.w * exp(-d1 * 0.0034) * (0.35 + 0.65 * dp_ambient);
-                }
-                energy_bolt += result.transmittance * (1.0 - transmission)
-                    * vec3(0.72, 0.86, 1.40) * (bolt_glow * (0.55 + 0.75 * local_storm));
-            }
-
             let visible_opacity = result.transmittance * (1.0 - transmission);
             result.distance += along * visible_opacity;
             weight_sum += visible_opacity;
@@ -1007,7 +946,7 @@ fn nubis_layer_march(aux_tex: texture_2d<f32>, ray: vec3<f32>, limit: f32, steps
     let sc_h = max(sun_cos * 0.5 + 0.5, 0.0);
     let under_lit = vec3(1.18, 0.56, 0.34) * (sunset_band * (0.20 + 0.45 * (sc_h * sc_h))
         * (1.0 - result.transmittance) * 0.28);
-    result.color = cloud_aerial(sun * energy_sun + energy_amb + energy_bolt + under_lit,
+    result.color = cloud_aerial(sun * energy_sun + energy_amb + under_lit,
         result.transmittance, ray, result.distance, haze);
     return result;
 }

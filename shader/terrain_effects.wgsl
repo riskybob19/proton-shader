@@ -58,50 +58,6 @@ fn build_half_res_guide(uv: vec2<f32>, depth: f32, depth_grad: f32, ray_length: 
     return HalfResGuide(size, inv_size, corner, frac, depths, best_cell, best_rel_diff, all_match);
 }
 
-// 4-tap voxel-normal & depth bilateral upsample of the temporally accumulated
-// half-res 3-layer Hybrid Voxel GI buffer reusing the unified HalfResGuide (zero extra depth loads!).
-fn sample_ssilvb_gi(uv: vec2<f32>, distance: f32, normal: vec3<f32>, guide: HalfResGuide) -> vec3<f32> {
-    let tolerance = max(0.45, 0.065 * distance);
-    // Beyond 22m on smooth depth-matched surfaces, 1-load unpack with zero extra depth/view math.
-    if distance > 22.0 && guide.all_match {
-        return unpack_hdr8(unpack_u32_vec4(textureLoad(gi_history, guide.best_cell, 0)).rgb);
-    }
-    let full_size_f = vec2<f32>(textureDimensions(scene_depth));
-    let full_size_i = vec2<i32>(full_size_f);
-    var gi_sum = vec3(0.0);
-    var w_sum = 0.0;
-    for (var tap = 0u; tap < 4u; tap += 1u) {
-        let tap_depth = guide.depths[tap];
-        if tap_depth <= 0.0 {
-            continue;
-        }
-        let off = vec2<i32>(i32(tap & 1u), i32(tap >> 1u));
-        let cell = clamp(guide.corner + off, vec2(0), guide.size - 1);
-        let tap_uv = (vec2<f32>(cell) + 0.5) * guide.inv_size;
-        let d_guide = length(view_position(tap_uv, tap_depth));
-        let s_rgb = unpack_hdr8(unpack_u32_vec4(textureLoad(gi_history, cell, 0)).rgb);
-        let d_diff = abs(d_guide - distance);
-        let depth_w = 1.0 - smoothstep(0.0, tolerance, d_diff);
-        var n_w = 1.0;
-        // Always verify neighbor normals on close-range (<18m) 90-degree block corners or depth edges.
-        if distance < 18.0 || d_diff > 0.12 * tolerance {
-            let tap_full = clamp(vec2<i32>(tap_uv * full_size_f), vec2(0), full_size_i - 1);
-            let tap_surf = surface_at(tap_full);
-            let ndot = select(0.5, max(dot(normal, tap_surf.normal), 0.0), tap_surf.present);
-            let n2 = ndot * ndot;
-            n_w = n2 * n2;
-        }
-        let axis = select(1.0 - guide.frac, guide.frac, off == vec2(1));
-        let w = axis.x * axis.y * (0.015 + 0.985 * depth_w * n_w);
-        gi_sum += s_rgb * w;
-        w_sum += w;
-    }
-    if w_sum <= 1e-4 {
-        return vec3(0.0);
-    }
-    return gi_sum / w_sum;
-}
-
 // Physical thermal boundary-layer chilling where molten lava contacts solid blocks:
 // Probes 12 points in the 3D lava tangent plane against scene_depth & surface_data to detect
 // shores, islands, pillars, cave walls, and lavafall contacts (rejecting foreground/overhead
@@ -232,7 +188,7 @@ fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32, guide: 
     if surface_is_lava(packed) {
         return vec4(lava_boundary_cooling(input.uv, position, distance, surface.normal, packed, input.color.rgb), input.color.a);
     }
-    if frame.dimension != 0 || (contact_ao <= 0.0 && !terrain_reflections && !shadows && !ssilvb_gi && !gi_rsm_bounce) {
+    if frame.dimension != 0 || (contact_ao <= 0.0 && !terrain_reflections && !shadows) {
         return input.color;
     }
     var color = input.color.rgb;
@@ -243,19 +199,23 @@ fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32, guide: 
     let ao_coverage = clamp(ambient + 0.62 * direct_fraction, 0.0, 1.0);
     let need_ao = contact_ao > 0.0 && ao_coverage > 0.0 && fog < 1.0 && distance < 360.0;
     if need_shadow || need_ao {
-        // Reuse unified HalfResGuide (zero extra scene_depth loads!): hardware bilinear on
-        // smooth terrain, nearest depth-matching 2x2 cell on steep voxel stairs and ridges.
-        var ao: vec4<f32>;
-        if guide.all_match && guide.best_rel_diff < 0.035 {
-            ao = textureSampleLevel(contact_visibility, linear_sampler, input.uv, 0.0);
-        } else {
-            ao = textureLoad(contact_visibility, guide.best_cell, 0);
+        // Reuse unified HalfResGuide (zero extra scene_depth loads!): skip contact_visibility
+        // entirely when AO is inactive and distant shadows (>= 24m) come from gi_history.a.
+        var ao = vec4(1.0, 1.0, 0.0, 0.0);
+        if need_ao || (need_shadow && distance < 24.0) {
+            if guide.all_match && guide.best_rel_diff < 0.035 {
+                ao = textureSampleLevel(contact_visibility, linear_sampler, input.uv, 0.0);
+            } else {
+                ao = textureLoad(contact_visibility, guide.best_cell, 0);
+            }
         }
         // Only fetch gi_history.a when distant shadows (>= 24m) actually consume it.
         var temp_shadow = 0.0;
         if need_shadow && distance >= 24.0 {
             temp_shadow = unpack_u32_vec4(textureLoad(gi_history, guide.best_cell, 0)).a;
         }
+        let dir_ss = select(0.0, select(ao.b, temp_shadow, distance >= 24.0), need_shadow);
+        if need_ao || dir_ss > 0.005 {
         var amb_occ = vec3(0.0);
         var dir_micro = 0.0;
         if need_ao {
@@ -277,7 +237,6 @@ fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32, guide: 
             amb_occ = vec3(contact_ao * (1.0 - grounded));
             dir_micro = contact_ao * direct_occ;
         }
-        let dir_ss = select(0.0, select(ao.b, temp_shadow, distance >= 24.0), need_shadow);
         // Prevent 4-bit ambient + 5-bit direct quantization from summing to <1.0 on sunlit
         // non-emissive surfaces and leaving ~5% un-occludable direct sunlight in distant shadows.
         let eff_direct = select(
@@ -320,28 +279,6 @@ fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32, guide: 
                 color += f_col * (0.34 * edge_sss * rim_gain);
             }
         }
-    }
-
-    if (ssilvb_gi || gi_rsm_bounce) && fog < 1.0 && distance > 0.08 && distance < 96.0 {
-        let bounce_irrad = sample_ssilvb_gi(input.uv, distance, surface.normal, guide);
-        if max(bounce_irrad.r, max(bounce_irrad.g, bounce_irrad.b)) > 1e-4 {
-            // Estimate physically linear receiver diffuse reflectance from pre-AO color
-            // normalized by direct/night exposure (never gamma-lifted sqrt, so dark foliage
-            // stays deep by day while midnight grass recovers true reflectance under RT ReSTIR DI).
-            let r_safe = max(input.color.rgb, vec3(0.0));
-            let r_max = max(r_safe.r, max(r_safe.g, r_safe.b));
-            let r_luma = dot(r_safe, frame.luminance);
-            let r_chroma = select(vec3(0.55), r_safe / max(r_max, 1e-4), r_max > 0.002);
-            let day_sun = smoothstep(-0.05, 0.25, frame.sun_direction.y);
-            let sky_lvl = surface_sky(packed);
-            let sky_norm = max(sky_lvl * sky_lvl, 0.12);
-            let day_norm = mix(0.042 * sky_norm, 0.55, direct_fraction);
-            let exposure_norm = mix(0.018, day_norm, day_sun);
-            let est_refl = clamp(r_luma / (r_luma + exposure_norm), 0.14, 0.82);
-            let r_albedo = clamp(r_chroma * est_refl, vec3(0.10), vec3(0.82));
-            let bounce_luma = dot(bounce_irrad, frame.luminance);
-            let bounce_guard = 1.0 / (1.0 + 0.35 * bounce_luma);
-            color += bounce_irrad * r_albedo * (1.05 * bounce_guard * (1.0 - fog));
         }
     }
 

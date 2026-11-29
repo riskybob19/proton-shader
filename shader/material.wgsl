@@ -1,4 +1,4 @@
-override tree_scattering: f32 = 1.25;
+override tree_scattering: f32 = 1.0;
 override bump_strength: f32 = 0.50;
 override labpbr_maps: bool = false;
 override labpbr_pom: bool = true;
@@ -1163,10 +1163,7 @@ fn material(input: MaterialInput) -> Surface {
     var sunlight = vec3(0.0);
     var sss_protected = vec3(0.0);
     var specular = vec3(0.0);
-    // Skip cloud_shadow() and shadow projection on strictly back-facing non-SSS surfaces
-    // whenever GI replaces the analytic outdoor bounce (~35-45% of shaded walls/cliffs).
-    let need_sun = !shadowed || leaves || no_l > 0.0 || subsurface > 0.0 || turf_side
-        || (sky > 0.0 && !(ssilvb_gi || gi_rsm_bounce));
+    let need_sun = !shadowed || leaves || no_l > 0.0 || subsurface > 0.0 || turf_side || sky > 0.0;
     if need_sun && max(light.r, max(light.g, light.b)) > 0.0 {
         let cloud = cloud_shadow(input.position);
         light *= cloud;
@@ -1231,8 +1228,7 @@ fn material(input: MaterialInput) -> Surface {
             }
             let diffuse = terrain_lift(no_l, 0.25)
                 * (1.0 - 0.5 * select(subsurface, 0.0, turf || is_sand || polished_stone)) * ao * ao;
-            let bounce_scale = select(0.033, 0.0, ssilvb_gi || gi_rsm_bounce);
-            let bounce = bounce_scale * (1.0 - shadow.visibility) * (1.0 - 0.1 * max(normal.y, 0.0))
+            let bounce = 0.033 * (1.0 - shadow.visibility) * (1.0 - 0.1 * max(normal.y, 0.0))
                 * (ao * sqrt(ao)) * sky2 * sky2;
             sunlight = diffuse * eon_mul * (dir_micro * pom_shadow) * shadow.visibility + bounce;
             if subsurface > 0.0 && sky >= 0.1 {
@@ -1325,18 +1321,33 @@ fn material(input: MaterialInput) -> Surface {
                 let scatter = sss_direct * select(1.0, leaf_strength, leaves);
                 sunlight += scatter;
                 if leaves || plant || turf_side || is_snow_mat || ice || transparent_solid {
-                    // Protect volumetric SSS inside connected shadowed canopies (all internal/backlit
-                    // leaf faces) as well as backlit plants, grass side overhangs, snow cornices,
-                    // ice, and honey/slime rims from screen-space contact shadow re-occlusion.
-                    let in_canopy = 1.0 - clamp(dot(shadow.visibility, vec3(0.333333)), 0.0, 1.0);
-                    let leaf_prot = max(clamp(-signed_no_l, 0.0, 1.0), 0.85 * in_canopy);
-                    let turf_prot = max(clamp(-signed_no_l, 0.0, 1.0), 0.85);
-                    let backlit_only = select(
-                        select(select(clamp(-signed_no_l, 0.0, 1.0), turf_prot, turf_side), leaf_prot, leaves),
-                        0.65 + 0.35 * (1.0 - no_v_sss),
-                        is_snow_mat || ice || transparent_solid,
-                    );
-                    sss_protected = scatter * (backlit_only * (1.0 - clamp(shadow.fade, 0.0, 1.0))) * light;
+                    // Protect volumetric SSS inside connected shadowed canopies ONLY within the
+                    // <24m near_contact_shadow range so distant (>88m) mountains in contact_ao.wgsl
+                    // can cleanly shadow backlit trees across the 24..112m valley without glowing!
+                    let near_prot = 1.0 - smoothstep(18.0, 24.0, sqrt(dist_sq));
+                    if near_prot > 0.001 {
+                        var mountain_vis = 1.0;
+                        if cached_distant_shadows && dist_sq < 576.0 && (leaves || plant)
+                            && frame.light_direction.y > 0.0005 && frame.light_direction.y < 0.72 {
+                            let prev_hf_anc = hf_anchor(frame.camera_position.xz - frame.camera_motion.xz);
+                            let d_exit = hf_shadow_map_exit(input.position, frame.light_direction, 88.0, 12.0);
+                            let m_occ = hf_trace_occlusion(world_volumes_previous, scattering_atlas_sampler,
+                                prev_hf_anc, frame.camera_position + input.position + vec3(0.0, 0.55, 0.0),
+                                d_exit, 400.0, 8u, 0.5, 0.75, 0.90);
+                            mountain_vis = 1.0 - m_occ;
+                            visibility *= mountain_vis;
+                            sunlight *= mix(1.0, mountain_vis, smoothstep(0.05, 0.5, m_occ));
+                        }
+                        let in_canopy = 1.0 - clamp(dot(shadow.visibility, vec3(0.333333)), 0.0, 1.0);
+                        let leaf_prot = max(clamp(-signed_no_l, 0.0, 1.0), 0.85 * in_canopy);
+                        let turf_prot = max(clamp(-signed_no_l, 0.0, 1.0), 0.85);
+                        let backlit_only = select(
+                            select(select(clamp(-signed_no_l, 0.0, 1.0), turf_prot, turf_side), leaf_prot, leaves),
+                            0.65 + 0.35 * (1.0 - no_v_sss),
+                            is_snow_mat || ice || transparent_solid,
+                        );
+                        sss_protected = scatter * (backlit_only * near_prot * mountain_vis * (1.0 - clamp(shadow.fade, 0.0, 1.0))) * light;
+                    }
                 }
             }
             if grass_blade {
@@ -1424,7 +1435,10 @@ fn material(input: MaterialInput) -> Surface {
         // Porous leaf volumes already carry continuous vertex AO + shadow-map depth + RNA sky SSS;
         // damp screen-space GTAO weight on leaves so 1m connected block steps don't get dark AO rings.
         let ambient_fraction = dot(ambient, frame.luminance) * inv_lum * select(1.0, 0.35, leaves);
-        let reflectivity = select(max(wet_film, smoothstep(0.37, 0.79, smoothness)),
+        // Dry sand keeps quartz GGX sun sparkles via `smoothness` without wasting Terrain SSR
+        // raymarching across dry beaches/deserts (wet rain-soaked sand still gets puddle SSR).
+        let base_refl = select(smoothstep(0.37, 0.79, smoothness), 0.0, is_sand);
+        let reflectivity = select(max(wet_film, base_refl),
             0.0, leaves || plant || input.fluid != 0u);
         var refl_payload = vec3(0.0);
         if reflectivity > 0.0 {

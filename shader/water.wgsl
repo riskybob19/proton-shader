@@ -269,15 +269,29 @@ fn water_fresnel(cosine: f32, eta: f32) -> f32 {
 }
 
 fn water_light_visibility(position: vec3<f32>, normal: vec3<f32>) -> f32 {
-    if !pack_shadow_active() {
+    if !shadows {
         return 1.0;
     }
-    let bias = pack_shadow_texel() * 0.45;
-    let shadow = pack_shadow_position(position + normal * bias);
-    if any(shadow < vec3(0.0)) || any(shadow > vec3(1.0)) {
-        return 1.0;
+    var vis = 1.0;
+    let sm_active = pack_shadow_active();
+    if sm_active {
+        let bias = pack_shadow_texel() * 0.45;
+        let shadow = pack_shadow_position(position + normal * bias);
+        if all(shadow >= vec3(0.0)) && all(shadow <= vec3(1.0)) {
+            let fade = pack_shadow_edge_fade(position, shadow);
+            if fade < 1.0 {
+                vis = mix(pack_shadow_compare(shadow.xy, shadow.z - 0.00024, false), 1.0, fade);
+            }
+        }
     }
-    return pack_shadow_compare(shadow.xy, shadow.z - 0.00024, false);
+    if vis > 0.01 && cached_distant_shadows && frame.light_direction.y > 0.0005 {
+        let prev_hf_anc = hf_anchor(frame.camera_position.xz - frame.camera_motion.xz);
+        let d_start = select(4.0, hf_shadow_map_exit(position, frame.light_direction, 88.0, 4.0), sm_active);
+        let hf_occ = hf_trace_occlusion(world_volumes_previous, scattering_atlas_sampler, prev_hf_anc,
+            frame.camera_position + position + vec3(0.0, 0.35, 0.0), d_start, 400.0, 10u, 0.5, 0.85, 1.0);
+        vis *= 1.0 - hf_occ;
+    }
+    return vis;
 }
 
 fn water_refracted_sample(input: MaterialInput, pixel: vec2<i32>, size: vec2<i32>, bottom: vec3<f32>,

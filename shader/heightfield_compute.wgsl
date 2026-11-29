@@ -13,12 +13,16 @@ fn hf_binary_search_depth(rel_xz: vec2<f32>, cam_y: f32, world_to_clip: mat4x4<f
         return vec2(0.0, 0.0);
     }
 
-    // 8-step binary search across Y in [-48, 272] (320m -> 1.25m bracket, finer than 2m HF cells).
-    var y_lo = -48.0;
-    var y_hi = 272.0;
-    var best_y = 0.0;
+    // 9-step binary search across full Overworld height Y in [-64, 320] (384m -> 0.75m bracket).
+    // Always converges to the HIGHEST terrain/ridge surface in the XZ column (preventing steep
+    // mountain cliff faces from converging downward or overwriting the peak crest with a lower wall).
+    var y_lo = -64.0;
+    var y_hi = 320.0;
+    var best_high_y = -1e9;
+    var has_high = false;
+    var best_near_y = 0.0;
     var best_err = 1e9;
-    for (var step = 0u; step < 8u; step += 1u) {
+    for (var step = 0u; step < 9u; step += 1u) {
         let y_mid = 0.5 * (y_lo + y_hi);
         let clip = world_to_clip * vec4(rel_xz.x, y_mid - cam_y, rel_xz.y, 1.0);
         if clip.w <= 0.1 {
@@ -46,21 +50,30 @@ fn hf_binary_search_depth(rel_xz: vec2<f32>, cam_y: f32, world_to_clip: mat4x4<f
         let col_z = linear_z(ndc.z);
         let scene_z = linear_z(d);
         let hit = view_position(uv, d);
+        let hit_y = cam_y + hit.y;
         let err = length(hit.xz - rel_xz);
+        if err < 2.6 && (!has_high || hit_y > best_high_y) {
+            best_high_y = hit_y;
+            has_high = true;
+        }
         if err < best_err {
             best_err = err;
-            best_y = cam_y + hit.y;
+            best_near_y = hit_y;
         }
-        if scene_z < col_z {
-            // Scene geometry is closer than this column point -> column point is below/behind terrain -> search higher.
+        if scene_z < col_z + 1.25 {
+            // Scene geometry is at or closer than this column point -> top of cliff/terrain is
+            // at or above y_mid -> search higher (fixes vertical cliffs truncating mid-wall!).
             y_lo = y_mid;
         } else {
-            // Scene geometry is further than this column point -> column point is in open air above terrain -> search lower.
+            // Scene geometry is further behind -> column point is in open air above terrain -> search lower.
             y_hi = y_mid;
         }
     }
+    if has_high {
+        return vec2(best_high_y, 1.0);
+    }
     if best_err < 4.2 {
-        return vec2(best_y, 1.0);
+        return vec2(best_near_y, 1.0);
     }
     return vec2(0.0, 0.0);
 }

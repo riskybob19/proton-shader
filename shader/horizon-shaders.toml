@@ -1,9 +1,9 @@
 schema = 1
 id = "photon_prototype"
 name = "Proton"
-version = "1.7.0"
+version = "1.7.1"
 api = "0.2"
-description = "Proton — a high-performance native Horizon shader with temporal hybrid GI, Decima-inspired distant shadows, volumetric clouds & god rays, physical foliage/water optics, and RDR2 filmic grading."
+description = "Proton — a high-performance native Horizon shader with cutting-edge Hi-Z & screen-space DDA reflections, Decima-inspired distant shadows, volumetric clouds & god rays, physical foliage/water optics, and RDR2 filmic grading."
 authors = ["Based on Photon by SixthSurge"]
 shared = ["common.wgsl"]
 
@@ -421,24 +421,16 @@ reads = ["cloud_aux", "world_volumes"]
 files = ["surface_data.wgsl", "skylight_mapping.wgsl", "heightfield_common.wgsl", "trunk_volume_common.wgsl", "shadow_projection.wgsl", "pack_shadow_read.wgsl"]
 
 [[post]]
-file = "ssilvb_gi.wgsl"
-name = "Half-resolution 3-layer hybrid voxel GI (SSILVB + Sky + RSM)"
-scale = 0.5
-output = "indirect_gi_raw"
-reads = ["taa_history_previous", "sky_lighting", "cloud_aux"]
-files = ["surface_data.wgsl", "atmosphere_read.wgsl", "skylight_mapping.wgsl", "environment.wgsl", "shadow_projection.wgsl", "pack_shadow_read.wgsl"]
-
-[[post]]
 file = "fog_scattering.wgsl"
 name = "Half-resolution volumetric fog and terrain clouds"
 scale = 0.5
 output = "fog_scattering"
-reads = ["sky_lighting", "cloud_aux", "cloud_environment_map"]
-files = ["atmosphere_read.wgsl", "shadow_transmission.wgsl", "clouds.wgsl", "air_fog_common.wgsl", "air_fog.wgsl", "underwater_fog.wgsl", "environment.wgsl", "cloud_shadow_read.wgsl", "rainbow.wgsl", "shadow_projection.wgsl", "pack_shadow_read.wgsl"]
+reads = ["sky_lighting", "cloud_aux", "cloud_environment_map", "world_volumes"]
+files = ["atmosphere_read.wgsl", "shadow_transmission.wgsl", "clouds.wgsl", "air_fog_common.wgsl", "air_fog.wgsl", "underwater_fog.wgsl", "environment.wgsl", "cloud_shadow_read.wgsl", "rainbow.wgsl", "heightfield_common.wgsl", "shadow_projection.wgsl", "pack_shadow_read.wgsl"]
 
 [[post]]
 file = "gi_temporal_compute.wgsl"
-name = "Half-resolution A-Trous GI denoise, temporal GI, and shadow accumulation"
+name = "Half-resolution temporal distant shadow accumulator"
 compute = true
 dispatch = "pixels"
 workgroup = [8, 8, 1]
@@ -449,8 +441,8 @@ writes = ["gi_history"]
 file = "composite.wgsl"
 name = "Terrain effects and depth-aware volume resolve"
 output = "taa_current"
-reads = ["sky_lighting", "cloud_aux", "cloud_environment_map", "cloud_screen_history", "reflection_history", "gi_history"]
-files = ["atmosphere_read.wgsl", "shadow_transmission.wgsl", "clouds.wgsl", "air_fog_common.wgsl", "air_fog.wgsl", "underwater_fog.wgsl", "environment.wgsl", "cloud_shadow_read.wgsl", "rainbow.wgsl", "celestial.wgsl", "surface_data.wgsl", "skylight_mapping.wgsl", "environment_read.wgsl", "terrain_effects.wgsl", "shadow_projection.wgsl", "pack_shadow_read.wgsl"]
+reads = ["sky_lighting", "cloud_aux", "cloud_environment_map", "cloud_screen_history", "reflection_history", "gi_history", "world_volumes"]
+files = ["atmosphere_read.wgsl", "shadow_transmission.wgsl", "clouds.wgsl", "air_fog_common.wgsl", "air_fog.wgsl", "underwater_fog.wgsl", "environment.wgsl", "cloud_shadow_read.wgsl", "rainbow.wgsl", "celestial.wgsl", "surface_data.wgsl", "skylight_mapping.wgsl", "environment_read.wgsl", "terrain_effects.wgsl", "heightfield_common.wgsl", "shadow_projection.wgsl", "pack_shadow_read.wgsl"]
 
 [[post]]
 file = "bloom.wgsl"
@@ -613,7 +605,7 @@ default = true
 id = "full_res_clouds"
 name = "Full-resolution screen-space clouds"
 type = "bool"
-default = false
+default = true
 
 [[options]]
 id = "underwater_fog"
@@ -628,7 +620,7 @@ type = "float"
 min = 0.0
 max = 2.0
 step = 0.05
-default = 1.25
+default = 1.0
 
 [[options]]
 id = "trunk_leaf_density"
@@ -792,7 +784,7 @@ default = true
 id = "underwater_marine_snow"
 name = "Underwater marine snow"
 type = "bool"
-default = true
+default = false
 
 [[options]]
 id = "underwater_distortion"
@@ -812,18 +804,6 @@ default = true
 [[options]]
 id = "neural_clouds"
 name = "Neural cloud scattering"
-type = "bool"
-default = true
-
-[[options]]
-id = "ssilvb_gi"
-name = "Screen-space GI (SSILVB)"
-type = "bool"
-default = true
-
-[[options]]
-id = "gi_rsm_bounce"
-name = "Off-screen sunlight bounce (RSM)"
 type = "bool"
 default = true
 
@@ -873,6 +853,13 @@ max = 1.0
 step = 0.05
 default = 0.45
 
+[[options]]
+id = "spatial_upscaler"
+name = "Spatial upscaler (<100% scale)"
+type = "choice"
+values = ["SGSR 1 (Anisotropic)", "FSR 1 (EASU + RCAS)", "Catmull-Rom (Fast)", "Bilinear"]
+default = "SGSR 1 (Anisotropic)"
+
 [[pages]]
 id = "settings"
 name = "Shader settings"
@@ -880,8 +867,8 @@ items = ["page:lighting", "page:shadows", "page:clouds", "page:sky_weather", "pa
 
 [[pages]]
 id = "lighting"
-name = "Lighting and GI"
-items = ["directional_skylight", "contact_ao", "ssilvb_gi", "gi_rsm_bounce", "tree_scattering", "trunk_leaf_density", "entity_lighting"]
+name = "Lighting"
+items = ["directional_skylight", "contact_ao", "tree_scattering", "trunk_leaf_density", "entity_lighting"]
 
 [[pages]]
 id = "shadows"
@@ -916,4 +903,4 @@ items = ["bump_strength", "labpbr_maps", "labpbr_pom", "wet_surfaces", "terrain_
 [[pages]]
 id = "display"
 name = "Display and post-processing"
-items = ["color_grading", "exposure", "color_saturation", "bloom_strength", "sun_lens_halo", "temporal_aa", "spatial_aa"]
+items = ["color_grading", "exposure", "color_saturation", "bloom_strength", "sun_lens_halo", "temporal_aa", "spatial_aa", "spatial_upscaler"]

@@ -600,10 +600,10 @@ fn forest_fog() -> vec4<f32> {
 
     // Burn off midday forest haze under bright direct sun while keeping dawn/dusk/wet mist rich.
     let noon_burnoff = mix(1.0, 0.18, photon_daylight().noon * (1.0 - frame.rain));
-    let target_ext = clamp((beta_cond * 0.35 + beta_haze * noon_burnoff) * forest_cover + beta_steam, 0.0, 0.011);
-    let base_h = mix(15.0, 20.0, w_taiga);
-    let species_h = mix(mix(base_h, 28.0, w_jungle), 11.0, w_swamp);
-    let target_h = mix(mix(species_h, max(species_h, 24.0), max(frame.wetness, frame.rain)), 13.0, post_rain * 0.55);
+    let target_ext = clamp((beta_cond * 0.28 + beta_haze * noon_burnoff) * forest_cover + beta_steam, 0.0, 0.0068);
+    let base_h = mix(14.0, 18.0, w_taiga);
+    let species_h = mix(mix(base_h, 20.0, w_jungle), 11.0, w_swamp);
+    let target_h = mix(mix(species_h, max(species_h, 20.0), max(frame.wetness, frame.rain)), 13.0, post_rain * 0.55);
 
     if !valid_prev {
         return vec4(target_ext, target_h, target_cool_tint, 1.0);

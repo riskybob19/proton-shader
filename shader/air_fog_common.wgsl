@@ -47,7 +47,7 @@ fn raymarch_air_fog(ray: vec3<f32>, distance: f32, jitter: f32, sky_access: f32,
     let forest_tint = mix(vec3(1.03, 1.00, 0.95), vec3(0.86, 0.95, 1.12), clamp(forest.z, 0.0, 1.0));
     let light = direct_atmosphere_light();
     let light_is_visible = max(light.r, max(light.g, light.b)) > 0.001;
-    let cast_shadow = !sky && light_is_visible && (pack_shadow_active() || (volumetric_clouds && cloud_cover > 0.0));
+    let cast_shadow = !sky && light_is_visible && (shadows || (volumetric_clouds && cloud_cover > 0.0));
     let dust_tint = vec3(1.18, 0.96, 0.72);
     let mist_tint = vec3(1.06, 1.01, 0.95);
     let drift = frame.time * vec2(0.0003, 0.00021);
@@ -106,50 +106,41 @@ fn raymarch_air_fog(ray: vec3<f32>, distance: f32, jitter: f32, sky_access: f32,
         direct_rayleigh = ambient_rayleigh;
         direct_mie = ambient_mie;
     } else {
-        let steps = u32(clamp(4.0 + 0.008 * travel, 4.0, 5.0));
+        let steps = u32(clamp(4.0 + 0.012 * travel, 4.0, 6.0));
         let step_length = travel / f32(steps);
         let step_scale = step_length * fog_strength * sky_access;
         let half_step_scale = 0.5 * step_scale;
-        let inv_h = 1.0 / h;
-        let inv_forest_h = 1.0 / forest_h;
-        var along = step_length * jitter;
         let dz = ray.y * step_length;
-        var y0 = y_start;
-        var profile0 = select(0.0, exp(-max(y0, 0.0) * inv_h), has_ground);
+        var y_a = y_start;
+        var along = step_length * jitter;
         for (var step = 0u; step < steps; step += 1u) {
+            let y_b = y_a + dz;
             let position = ray * along;
-            let world_y = frame.camera_position.y + position.y - FOG_SEA_LEVEL;
             let world_xz = frame.camera_position.xz + position.xz;
             let noise = textureSampleLevel(wave_noise, wave_noise_sampler, world_xz * 0.001 + drift, 0.0).a;
-            let d_rayleigh = exp(-max(world_y - 30.0, 0.0) * (1.0 / 43.3)) * half_step_scale;
-            let d_mie = exp(-max(world_y - 7.0, 0.0) * (1.0 / 12.0)) * mix(0.80, 1.20, noise) * half_step_scale;
+            // Integrate vertical exponential layers analytically across [y_a, y_b] so high-altitude
+            // downward views match full-res air_fog_transmittance() exactly with zero midpoint error.
+            let d_rayleigh = exp_layer_path(y_a - 30.0, y_b - 30.0, 1.0, 43.3) * half_step_scale;
+            let d_mie = exp_layer_path(y_a - 7.0, y_b - 7.0, 1.0, 12.0) * mix(0.80, 1.20, noise) * half_step_scale;
             var ground_step = 0.0;
             if has_ground {
-                let y1 = y0 + dz;
-                let profile1 = exp(-max(y1, 0.0) * inv_h);
-                var mean_profile = 0.5 * (profile0 + profile1);
-                if abs(dz) > 0.001 * h {
-                    mean_profile = clamp((min(y1, 0.0) - min(y0, 0.0) + h * (profile0 - profile1)) / dz, 0.0, 1.0);
-                }
-                y0 = y1;
-                profile0 = profile1;
-                ground_step = layer.x * mean_profile * step_scale;
+                ground_step = layer.x * exp_layer_path(y_a, y_b, 1.0, h) * step_scale;
             }
             var forest_step = 0.0;
             if has_forest {
                 let bank = 0.72 + 0.28 * sin(world_xz.x * 0.011 + cos(world_xz.y * 0.009));
-                forest_step = forest.x * exp(-max(world_y - 8.0, 0.0) * inv_forest_h)
+                forest_step = forest.x * exp_layer_path(y_a - 8.0, y_b - 8.0, 1.0, forest_h)
                     * mix(0.68, 1.32, noise) * bank * step_scale;
             }
             var dust_step = 0.0;
             if has_dust {
-                dust_step = desert_dust * exp(-max(world_y - 4.0, 0.0) * (1.0 / 18.0))
+                dust_step = desert_dust * exp_layer_path(y_a - 4.0, y_b - 4.0, 1.0, 18.0)
                     * mix(0.75, 1.25, noise) * step_scale;
             }
             var dawn_step = 0.0;
             if has_dawn {
                 let bank = 0.65 + 0.35 * sin(world_xz.x * 0.017 + cos(world_xz.y * 0.013) + frame.time * 0.025);
-                dawn_step = dawn_mist * exp(-max(world_y - 1.5, 0.0) * (1.0 / 8.5))
+                dawn_step = dawn_mist * exp_layer_path(y_a - 1.5, y_b - 1.5, 1.0, 8.5)
                     * smoothstep(0.25, 0.80, noise) * bank * step_scale;
             }
             let droplets = ground_step + forest_step + dust_step + dawn_step;
@@ -161,12 +152,13 @@ fn raymarch_air_fog(ray: vec3<f32>, distance: f32, jitter: f32, sky_access: f32,
             let rayleigh_step = visible * d_rayleigh;
             let mie_step = visible * (mie_scattering * d_mie + ground_step + forest_step * forest_tint
                 + dust_step * dust_tint + dawn_step * mist_tint);
-            let sun = fog_shadow(position);
+            let sun = fog_shadow(position, fract(jitter + f32(step) * 0.381966));
             ambient_rayleigh += rayleigh_step;
             ambient_mie += mie_step;
             direct_rayleigh += rayleigh_step * sun;
             direct_mie += mie_step * sun;
             transmittance *= step_transmittance;
+            y_a = y_b;
             along += step_length;
         }
     }
@@ -231,7 +223,8 @@ fn air_fog_transmittance(ray: vec3<f32>, distance: f32, sky_access: f32) -> vec3
 
     var droplets = 0.0;
     if forest.x > 1e-5 {
-        droplets += forest.x * exp_layer_path_p0(y_start - 8.0, y_end - 8.0, distance, max(forest.y, 10.0), fp_c.a) * full_scale;
+        // Match the spatial mean (0.72) of the undulating forest mist bank in raymarch_air_fog().
+        droplets += forest.x * exp_layer_path_p0(y_start - 8.0, y_end - 8.0, distance, max(forest.y, 10.0), fp_c.a) * (0.72 * full_scale);
     }
     if desert_dust > 1e-5 {
         droplets += desert_dust * exp_layer_path(y_start - 4.0, y_end - 4.0, distance, 18.0) * full_scale;

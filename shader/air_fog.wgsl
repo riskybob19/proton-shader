@@ -1,27 +1,51 @@
 override colored_shafts: bool = false;
 
-fn fog_shadow(position: vec3<f32>) -> vec3<f32> {
-    // RDR2 unified atmosphere: cast live volumetric cloud shadows directly through
-    // the air column across the entire view distance (creating sweeping cloud god rays
-    // and shadowed mountain valleys even beyond the 128-block terrain shadow map).
+// Unified terrain shadow visibility for volumetric air fog & crepuscular sunbeams:
+// combines the 112m 3D shadow map with the 1024m Decima scrolled terrain heightfield
+// (world_volumes) so distant mountains block volumetric Mie forward-scattering and god rays
+// cleanly instead of leaking sunlight through solid mountain walls.
+fn fog_terrain_visibility(position: vec3<f32>, jitter: f32) -> vec3<f32> {
+    if !shadows {
+        return vec3(1.0);
+    }
+    var light = vec3(1.0);
+    let sm_active = pack_shadow_active();
+    if sm_active {
+        let p = pack_shadow_position(position);
+        if all(p.xy >= vec2(0.0)) && all(p.xy <= vec2(1.0)) && p.z > 0.0 && p.z < 1.0 {
+            let fade = pack_shadow_edge_fade(position, p);
+            if fade < 1.0 {
+                let solid = pack_shadow_compare(p.xy, p.z, false);
+                var sm_vis = vec3(solid);
+                if colored_shafts {
+                    sm_vis = shadow_transmission(p.xy, p.z, solid);
+                }
+                light = mix(sm_vis, vec3(1.0), fade);
+                if max(light.r, max(light.g, light.b)) <= 0.01 {
+                    return vec3(0.0);
+                }
+            }
+        }
+    }
+    if cached_distant_shadows && frame.light_direction.y > 0.0005 {
+        let anchor = hf_anchor(frame.camera_position.xz);
+        let world_origin = frame.camera_position + position;
+        let d_start = select(4.0, hf_shadow_map_exit(position, frame.light_direction, 84.0, 4.0), sm_active);
+        let hf_occ = hf_trace_occlusion(world_volumes, linear_sampler, anchor,
+            world_origin, d_start, 420.0, 12u, jitter, 0.90, 1.40);
+        light *= 1.0 - hf_occ;
+    }
+    return light;
+}
+
+fn fog_shadow(position: vec3<f32>, jitter: f32) -> vec3<f32> {
+    // RDR2 unified atmosphere: cast both live volumetric cloud shadows AND full-range
+    // mountain/terrain shadows (112m shadow map + 512m Decima heightfield) through the air column.
     let cloud_vis = select(1.0, cloud_shadow_fast(position), volumetric_clouds && cloud_cover > 0.0);
-    if !pack_shadow_active() {
-        return vec3(cloud_vis);
+    if cloud_vis <= 0.01 {
+        return vec3(0.0);
     }
-    let p = pack_shadow_position(position);
-    if any(p.xy < vec2(0.0)) || any(p.xy > vec2(1.0)) || p.z <= 0.0 || p.z >= 1.0 {
-        return vec3(cloud_vis);
-    }
-    let fade = pack_shadow_edge_fade(position, p);
-    if fade >= 1.0 {
-        return vec3(cloud_vis);
-    }
-    let solid = pack_shadow_compare(p.xy, p.z, false);
-    var light = vec3(solid);
-    if colored_shafts {
-        light = shadow_transmission(p.xy, p.z, solid);
-    }
-    return mix(light, vec3(1.0), fade) * cloud_vis;
+    return fog_terrain_visibility(position, jitter) * cloud_vis;
 }
 
 fn fog_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
@@ -62,14 +86,20 @@ fn cloud_terrain_sunbeams(ray: vec3<f32>, distance: f32, jitter: f32, sky_access
         let w1 = mix(t1, t1 * t1, 0.35);
         let dt = w1 - w0;
         let pos = ray * d;
-        let vis = cloud_shadow_fast(pos);
+        let cloud_v = cloud_shadow_fast(pos);
+        var terrain_v = 1.0;
+        if cloud_v > 0.05 && shadows {
+            let tv = fog_terrain_visibility(pos, fract(jitter + f32(i) * 0.381966));
+            terrain_v = max(tv.r, max(tv.g, tv.b));
+        }
+        let vis = cloud_v * terrain_v;
         let shaft_vis = smoothstep(0.32, 0.90, vis);
         let shaft = shaft_vis * shaft_vis;
         let world_y = frame.camera_position.y + pos.y;
         let alt_fade = exp(-max(world_y - 63.0, 0.0) * 0.0045) * smoothstep(0.0, 20.0, CLOUD_BASE - world_y);
         let dist_fade = (1.0 - exp(-d * 0.016)) * exp(-d * 0.0014);
         illumination += shaft * alt_fade * dist_fade * dt;
-        shadow_sum += (1.0 - vis) * dt;
+        shadow_sum += (1.0 - cloud_v) * dt;
     }
     let cloud_contrast = smoothstep(0.03, 0.28, shadow_sum);
     if cloud_contrast <= 0.001 {

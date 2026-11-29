@@ -1,5 +1,5 @@
-override underwater_marine_snow: bool = true;
-override full_res_clouds: bool = false;
+override underwater_marine_snow: bool = false;
+override full_res_clouds: bool = true;
 override native_water_mirror: bool = false;
 
 const MARINE_SHELL_DISTS = array<f32, 3>(3.2, 6.8, 12.5);
@@ -77,7 +77,7 @@ fn load_screen_cloud(px: vec2<i32>) -> vec4<f32> {
 // (automatically falling back to valid-masked 2x2 bilinear on terrain/foliage silhouettes).
 fn sample_screen_cloud_bilateral(uv: vec2<f32>) -> vec4<f32> {
     let tex_size = vec2<i32>(textureDimensions(cloud_screen_history));
-    if full_res_clouds {
+    if use_full_res_clouds(full_res_clouds, tex_size) {
         let px = clamp(vec2<i32>(uv * vec2<f32>(tex_size)), vec2(0), tex_size - 1);
         let raw = load_screen_cloud(px);
         if raw.a < 0.01 {
@@ -182,14 +182,8 @@ fn post(input: PostInput) -> vec4<f32> {
                     let visible_distance = mix(cloud_distance, 2600.0, smoothstep(0.90, 1.0, sc.a));
                     sky_rainbow = rainbow_color(ray, visible_distance);
                 }
-                let flash = storm_flash();
-                var sheet_lightning = vec3(0.0);
-                if flash > 0.001 {
-                    let strike_align = pow(clamp(dot(ray, storm_flash_dir()), 0.0, 1.0), 6.0);
-                    sheet_lightning = vec3(0.62, 0.78, 1.15) * (flash * strike_align * (1.0 - sc.a) * 1.9);
-                }
                 let bg_sky = atmo_all + celestial;
-                var native_sky = bg_sky * sc.a + sc.rgb + sheet_lightning + sky_rainbow;
+                var native_sky = bg_sky * sc.a + sc.rgb + sky_rainbow;
 
                 let sky_access = air_fog_sky_access();
                 // At/above cloud altitude, ground-level horizon air fog sits physically BEHIND
@@ -199,7 +193,7 @@ fn post(input: PostInput) -> vec4<f32> {
                 if fog_strength > 0.0 && sky_access > 0.0 {
                     haze = raymarch_air_fog(ray, max(frame.render_distance, 32.0), 0.5, sky_access, true);
                     let bg_hazed = bg_sky * haze.transmittance + haze.scattering;
-                    let cloud_front = bg_hazed * sc.a + sc.rgb + sheet_lightning + sky_rainbow;
+                    let cloud_front = bg_hazed * sc.a + sc.rgb + sky_rainbow;
                     let fog_front = native_sky * haze.transmittance + haze.scattering;
                     native_sky = mix(fog_front, cloud_front, cloud_above_fog);
                 }
@@ -224,10 +218,6 @@ fn post(input: PostInput) -> vec4<f32> {
                                 let cloud_distance = textureLoad(cloud_aux, cell, 0).r;
                                 let visible_distance = mix(cloud_distance, 2600.0, smoothstep(0.90, 1.0, pano_a));
                                 pano_extra += rainbow_color(ray, visible_distance) * (1.0 - p_fade);
-                            }
-                            if flash > 0.001 {
-                                let strike_align = pow(clamp(dot(ray, storm_flash_dir()), 0.0, 1.0), 6.0);
-                                pano_extra += vec3(0.62, 0.78, 1.15) * (flash * strike_align * (1.0 - pano_a) * 1.9);
                             }
                         }
                         let pano_cel = select(vec3(0.0), sky_celestial(ray), pano_a > 0.001 && ray.y > -0.05);
@@ -263,9 +253,6 @@ fn post(input: PostInput) -> vec4<f32> {
     let ray = world / max(ray_length, 1e-6);
     let distance = fog_distance(ray_length, input.depth);
 
-    // Exact full-resolution analytic fog transmittance inlined here (eliminates the separate
-    // half-res fog_transmittance pass, saves 0.25 post-target units, and kills silhouette bleed!).
-    let analytic_trans = fog_transmittance_at(ray, input.depth, distance);
     var rainbow = vec3(0.0);
     if !sky && frame.eye_in == 0u && distance > 250.0 {
         rainbow = rainbow_color(ray, distance);
@@ -276,13 +263,25 @@ fn post(input: PostInput) -> vec4<f32> {
     var total = 0.0;
     var best_scattering = vec3(0.0);
     if guide.all_match {
-        let bs = textureSampleLevel(fog_scattering, linear_sampler, input.uv, 0.0).rgb;
-        let cloud_vis = clamp(dot(analytic_trans, vec3(0.333333)), 0.0, 1.0);
-        color = terrain.rgb * analytic_trans + bs + rainbow * cloud_vis;
+        let fog_tap = textureSampleLevel(fog_scattering, linear_sampler, input.uv, 0.0);
+        let bs = fog_tap.rgb;
+        // On smooth foreground/midground terrain (<140m), Rayleigh chromatic dispersion is <0.5%,
+        // so reuse half-res fog_scattering.a directly (eliminates 4 sky_lighting loads + 5 exp()
+        // calls on ~70% of full-res pixels). Keep exact full-res RGB transmittance underwater, on
+        // silhouettes (!guide.all_match), and on distant (>140m) mountains.
+        var trans: vec3<f32>;
+        if !sky && !use_underwater_fog() && distance < 140.0 {
+            trans = vec3(clamp(fog_tap.a, 0.0, 1.0));
+        } else {
+            trans = fog_transmittance_at(ray, input.depth, distance);
+        }
+        let cloud_vis = clamp(dot(trans, vec3(0.333333)), 0.0, 1.0);
+        color = terrain.rgb * trans + bs + rainbow * cloud_vis;
         best_scattering = bs;
         total = -1.0;
     }
     if total == 0.0 {
+        let analytic_trans = fog_transmittance_at(ray, input.depth, distance);
         var best_diff = 1e30;
         let inv_depth = 1.0 / max(input.depth, 1e-8);
         for (var tap = 0u; tap < 4u; tap += 1u) {
@@ -320,7 +319,7 @@ fn post(input: PostInput) -> vec4<f32> {
             let fog = raymarch_underwater(ray, distance, 0.5);
             color = terrain.rgb * fog.transmittance + fog.scattering;
         } else if !sky && fog_strength > 0.0 && air_fog_sky_access() > 0.0 {
-            let fog = raymarch_air_fog(ray, distance, 0.5, air_fog_sky_access(), true);
+            let fog = raymarch_air_fog(ray, distance, 0.5, air_fog_sky_access(), false);
             color = terrain.rgb * fog.transmittance + fog.scattering + rainbow;
         } else {
             color = terrain.rgb + rainbow;
@@ -338,15 +337,18 @@ fn post(input: PostInput) -> vec4<f32> {
         let end = min(max(frame.fog_render.y, 16.0), max(frame.render_distance, 32.0));
         let ax = abs(world.x);
         let az = abs(world.z);
-        // Inside 45% of render distance, r^8 < 0.0017 -> border < 0.002; skip pow() + exp2() on ~80% of terrain.
-        if sky_access > 0.001 && max(ax, az) >= end * 0.45 {
+        let v_band = max(32.0, end * 0.25);
+        // Gate early-out on BOTH horizontal squircle AND vertical depth (world.y + end < v_band)
+        // so flying high over low ocean/valleys never triggers a sharp 90-degree square corner at 0.45*end!
+        if sky_access > 0.001 && (max(ax, az) >= end * 0.45 || -world.y >= end - v_band) {
             let cubic_xz = pow(ax * ax * ax + az * az * az, 1.0 / 3.0);
             let r_ratio = cubic_xz / end;
             let r2 = r_ratio * r_ratio;
             let r4 = r2 * r2;
             var border_vis = exp2(-8.0 * r4 * r4);
             border_vis = mix(border_vis, 1.0, 0.75 * photon_dampen(clamp(ray.y * 5.0, 0.0, 1.0)));
-            border_vis *= clamp((world.y + end) * (1.0 / 16.0), 0.0, 1.0);
+            let v_fade = smoothstep(0.0, v_band, world.y + end);
+            border_vis *= v_fade;
             let border = 1.0 - clamp(border_vis, 0.0, 1.0);
             if border > 0.002 {
                 let atmo_only = atmosphere(ray);

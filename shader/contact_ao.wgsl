@@ -195,9 +195,10 @@ fn distant_shadow_weight(position: vec3<f32>, distance: f32) -> f32 {
 // Uses local thickness bounds (6..22m) and strict foreground rejection (sample_z > ray_z * 0.82)
 // so foreground trees/cliffs across a ravine NEVER cast fake screen-space occlusion halos.
 fn half_distant_shadow(position: vec3<f32>, normal: vec3<f32>, distance: f32,
-    uv: vec2<f32>, center_depth: f32, world_to_clip: mat4x4<f32>, size: vec2<f32>, jitter: f32, fade: f32) -> f32 {
+    uv: vec2<f32>, center_depth: f32, world_to_clip: mat4x4<f32>, size: vec2<f32>,
+    jitter: f32, fade: f32, is_foliage: bool) -> f32 {
     let light = frame.light_direction;
-    if fade <= 0.001 || dot(normal, light) <= 0.0 || light.y <= 0.025 {
+    if fade <= 0.001 || (!is_foliage && dot(normal, light) <= 0.0) || light.y <= 0.0005 {
         return 0.0;
     }
 
@@ -209,8 +210,10 @@ fn half_distant_shadow(position: vec3<f32>, normal: vec3<f32>, distance: f32,
     let light_b = cross(light, light_t);
     let ray_dir = normalize(light + (light_t * cos(angle) + light_b * sin(angle)) * cone_r);
 
-    // Strictly outward normal-biased world origin so vertical cliff walls never self-intersect.
-    let origin_world = position + normal * clamp(distance * 0.0018, 0.14, 0.55);
+    // Strictly outward normal-biased world origin so vertical cliff walls never self-intersect
+    // (bias upward on back-facing foliage so backlit leaf cubes don't push into their own crown).
+    let bias_dir = select(normal, vec3(0.0, 1.0, 0.0), is_foliage && dot(normal, light) <= 0.0);
+    let origin_world = position + bias_dir * clamp(distance * 0.0018, 0.14, 0.55);
     let clip0 = world_to_clip * vec4(origin_world, 1.0);
     if clip0.w <= 0.01 {
         return 0.0;
@@ -291,47 +294,25 @@ fn half_distant_shadow(position: vec3<f32>, normal: vec3<f32>, distance: f32,
     return smoothstep(0.0, 0.62, blocked) * fade;
 }
 
-// Tier 3: Decima-inspired cached world-space terrain heightfield shadow march (96..512m):
-// marches 16 jittered steps along frame.light_direction in world space against the
-// scrolled 512x512 terrain_heightfield cache, casting true 360-degree off-screen
-// mountain and hill shadows across valleys with zero screen-space halo artifacts.
-fn cached_heightfield_shadow(position: vec3<f32>, normal: vec3<f32>, distance: f32, jitter: f32, fade: f32) -> f32 {
+// Tier 3: Decima-inspired cached world-space terrain heightfield shadow march (0..512m):
+// marches along frame.light_direction in world space against the scrolled 512x512
+// world_volumes heightfield cache, casting true 360-degree mountain shadows across valleys
+// (including near/mid terrain inside the 112m shadow map shadowed by >90m mountains!).
+fn cached_heightfield_shadow(position: vec3<f32>, normal: vec3<f32>, d_start: f32,
+    steps: u32, jitter: f32, fade: f32, is_foliage: bool) -> f32 {
     if !cached_distant_shadows || fade <= 0.001 {
         return 0.0;
     }
     let light = frame.light_direction;
-    if dot(normal, light) <= 0.0 || light.y <= 0.03 {
+    if (!is_foliage && dot(normal, light) <= 0.0) || light.y <= 0.0005 {
         return 0.0;
     }
     let anchor = hf_anchor(frame.camera_position.xz);
-    let world_origin = frame.camera_position + position + normal * 0.55;
-    let max_march = min(290.0, max(55.0, (320.0 - world_origin.y) / max(light.y, 0.08)));
-    const HF_STEPS: u32 = 16u;
-    let inv_steps = 1.0 / f32(HF_STEPS);
-    var blocked = 0.0;
-    for (var i = 0u; i < HF_STEPS; i += 1u) {
-        let t = (f32(i) + 0.25 + 0.75 * jitter) * inv_steps;
-        let d = 2.2 + max_march * (0.14 * t + 0.86 * t * t * t);
-        let sample_w = world_origin + light * d;
-        let uv = hf_world_to_uv(sample_w.xz, anchor);
-        if any(uv <= vec2(0.01)) || any(uv >= vec2(0.99)) {
-            break;
-        }
-        let hf = textureSampleLevel(world_volumes, linear_sampler, vec2(uv.x, uv.y * (HF_SIZE / WORLD_VOL_HEIGHT)), 0.0);
-        if hf.g > 0.35 {
-            let bias = 0.65 + 0.005 * d;
-            let excess = hf.r - sample_w.y;
-            if excess > bias {
-                let penumbra = smoothstep(bias, bias + 0.75 + 0.007 * d, excess);
-                let conf = smoothstep(0.35, 0.70, hf.g);
-                blocked = max(blocked, penumbra * conf);
-                if blocked >= 0.98 {
-                    break;
-                }
-            }
-        }
-    }
-    return smoothstep(0.0, 0.62, blocked) * fade;
+    let bias_dir = select(normal, vec3(0.0, 1.0, 0.0), is_foliage && dot(normal, light) <= 0.0);
+    let world_origin = frame.camera_position + position + bias_dir * 0.55;
+    let occ = hf_trace_occlusion(world_volumes, linear_sampler, anchor,
+        world_origin, d_start, 420.0, steps, jitter, 0.65, 0.85);
+    return occ * fade;
 }
 
 // 4-tap local valley/crevice ambient occlusion over linear-Z depth_hiz_4 (48..320m):
@@ -491,21 +472,36 @@ fn post(input: PostInput) -> vec4<f32> {
         ambient_sss *= mix(1.0, 0.25, clamp(branch_core, 0.0, 1.0));
     }
     let direct_fraction = surface_direct(packed);
+    let is_foliage = surface_is_foliage(packed);
     if shadows && direct_fraction > 0.0 {
-        if pack_shadow_active() && distance < 24.0 {
+        let sm_active = pack_shadow_active();
+        if sm_active && distance < 24.0 {
             blocked = near_contact_shadow(center, surface.normal, distance, world_to_clip, size, jitter);
+            // Catch distant (>88m) mountains casting shadows all the way onto near (<24m) valley terrain.
+            // Deterministic 0.5 jitter keeps <24m mountain shadows flicker-free without temporal blur.
+            if blocked < 0.95 && cached_distant_shadows {
+                let d_exit = hf_shadow_map_exit(center, frame.light_direction, 88.0, 12.0);
+                let macro_hf = cached_heightfield_shadow(center, surface.normal, d_exit, 12u, 0.5, 1.0, is_foliage);
+                blocked = max(blocked, macro_hf);
+            }
         } else {
             let fade = distant_shadow_weight(center, distance);
             if fade > 0.001 {
-                // Evaluate cheaper 2D heightfield march first; skip expensive 16-step Hi-Z SSRT
-                // whenever terrain is already fully occluded by distant mountains/hills.
-                let hf_b = cached_heightfield_shadow(center, surface.normal, distance, jitter, fade);
-                if hf_b >= fade * 0.95 {
+                // Outside or fading out of the 112m shadow map: full heightfield + Hi-Z SSRT.
+                let d_start = select(2.2, mix(hf_shadow_map_exit(center, frame.light_direction, 88.0, 2.2), 2.2, fade), sm_active);
+                let hf_b = cached_heightfield_shadow(center, surface.normal, d_start, 16u, jitter, max(fade, select(0.0, 1.0, sm_active)), is_foliage);
+                if hf_b >= max(fade, 0.95) * 0.95 {
                     blocked = hf_b;
                 } else {
-                    let ssrt_b = half_distant_shadow(center, surface.normal, distance, uv, depth, world_to_clip, size, jitter, fade);
+                    let ssrt_b = half_distant_shadow(center, surface.normal, distance, uv, depth, world_to_clip, size, jitter, fade, is_foliage);
                     blocked = max(ssrt_b, hf_b);
                 }
+            } else if sm_active && cached_distant_shadows {
+                // Mid-range (24..74m) valley terrain inside the 112m shadow map: march strictly
+                // past the shadow-map sphere (R=88m) so distant mountains cast full shadows across
+                // the valley without ever interfering with near-field shadow-map detail.
+                let d_exit = hf_shadow_map_exit(center, frame.light_direction, 88.0, 12.0);
+                blocked = cached_heightfield_shadow(center, surface.normal, d_exit, 12u, jitter, 1.0, is_foliage);
             }
         }
     }

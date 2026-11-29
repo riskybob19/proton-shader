@@ -1,4 +1,4 @@
-override full_res_clouds: bool = false;
+override full_res_clouds: bool = true;
 
 fn cloud_coverage(world: vec2<f32>) -> f32 {
     return cumulus_coverage(world);
@@ -19,7 +19,8 @@ fn compute(input: ComputeInput) {
     }
 
     let full_size = vec2<i32>(textureDimensions(scene_depth));
-    let size = select(max(full_size / 2, vec2(1)), full_size, full_res_clouds);
+    let use_full = use_full_res_clouds(full_res_clouds, full_size);
+    let size = select(max(full_size / 2, vec2(1)), full_size, use_full);
     let stride = cloud_trace_stride(size);
     let tile_grid = (size + vec2(stride - 1)) / stride;
     if any(tile >= tile_grid) {
@@ -46,7 +47,7 @@ fn compute(input: ComputeInput) {
 
     // Match cloud_screen_compute.wgsl's exact depth load (1:1 in full-res, 2x2 min-depth in 0.5x).
     var depth: f32;
-    if full_res_clouds {
+    if use_full {
         depth = textureLoad(scene_depth, min(pixel, full_size - 1), 0);
     } else {
         let full_base = min(pixel * 2, full_size - 1);
