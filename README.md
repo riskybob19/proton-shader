@@ -1,6 +1,6 @@
-# Proton — Native Horizon Shader
+# Proton
 
-Proton is a **100% original**, high-performance native WGSL shader pack built from the ground up for **Horizon** (Shader API `0.2`), featuring a 3-cascade GPU FFT ocean engine, volumetric Nubis clouds, Bortle-1 night skies with volumetric auroras, 8-wavelength spectral atmosphere, and 1024 m distant mountain shadows.
+Proton is a native WGSL shader pack for **Horizon** (Shader API `0.2`), designed for realistic lighting, natural atmosphere, and strong real-time performance.
 
 ![River Valley & Volumetric Clouds](screenshots/screenshot1.png)
 
@@ -10,24 +10,23 @@ Proton is a **100% original**, high-performance native WGSL shader pack built fr
 
 ![Starry Night Village & Blocklight](screenshots/screenshot6.png)
 
-## Highlights
-- **Bortle-1 Night Sky & Volumetric Auroras** — Equal-angle cube-face Moffat ($\beta = 3$) atmospheric-seeing starfield with Yale Bright Star Catalog blackbody colors, foreground sky-veil contrast masking, TAA-safe Kolmogorov chromatic twinkling, Lommel-Seeliger lunar regolith with earthshine & Mie aureole, public-domain NASA SVS #4851 Milky Way, and curved-shell Lawlor & Genetti (2011) 3-line spectroscopic auroras.
-- **Volumetric Nubis Clouds & Live Spectral Atmosphere** — Multi-formation weather-map cloud synthesis (stratus, humilis, mediocris, congestus, cumulonimbus anvils) driven by Sundqvist relative-humidity cloud fractions, 64³ 4-channel Alligator / Curly-Alligator 3D noise, BSM-free 3D exponential solar lighting, screen-space temporal reconstruction, terrain-shadowed volumetric sunbeams, and a live 8-wavelength Rayleigh / Mie / Chappuis ozone atmosphere with Earth's shadow, Belt of Venus twilight, airglow, and Zodiacal light.
-- **3-Cascade GPU FFT Ocean & Water Optics** — Real-time 2D IFFT Elfouhaily (1997) + TMA ocean spectrum with Lutz (HPG 2024) hexagonal aperiodic blending, Tessendorf choppy crest sharpening, exact 2×2 Jacobian FFT caustics, depth-based absorption & multi-scattering, backlit crest translucency, and water reflections.
-- **Far-Reaching Shadows & Contact Shading** — Crisp 2048² 112 m shadow maps seamlessly blended into a scrolled 1024 m Decima terrain heightfield shadow cache, paired with a 3D trunk-proximity branch density volume and half-resolution GTAO + contact shadows.
-- **Physical Foliage, Terrain & Lighting** — Correlated canopy subsurface scattering, rough diffuse & micro-shadowing, Born & Wolf conductor Fresnel, rain puddles, smooth coloured blocklight, and custom Nether & End atmospheres.
-- **Post-Processing & Spatial Upscaling** — 18-DOP shared-memory TAA, built-in spatial upscalers (SGSR 1, FSR 1, Catmull-Rom) for `<100%` render scale, bloom, sun lens glow, **RDR2 Filmic** & **Khronos PBR Neutral** color grading, and exact sRGB Spatiotemporal Blue Noise (STBN) dithering.
+## Features
+- **Sky, Night & Auroras** — Physically based daytime and twilight skies, a deep starry night sky with realistic star colors and twinkling, a detailed moon, the Milky Way, and layered volumetric auroras.
+- **Volumetric Clouds & Sunbeams** — Multi-layered 3D clouds spanning cumulus, stratus, and storm formations with live terrain shadows, volumetric god rays, biome mist, rainbows, and heat shimmer.
+- **Ocean & Water** — GPU-simulated ocean waves with natural motion across distances, sharp underwater caustics, depth-based color absorption, backlit wave crests, and reflections.
+- **Lighting & Shadows** — Crisp near-field shadow maps seamlessly blended into distant mountain shadows, grounded contact shading, softly backlit foliage, rain puddles, and smooth colored blocklight.
+- **Nether & End** — Atmospheric Nether haze with cooling lava along solid edges, plus a custom End sky and lighting.
+- **Post-Processing & Upscaling** — Temporal anti-aliasing, built-in spatial upscaling (SGSR, FSR, Catmull-Rom) for lower render scales, bloom, sun lens glow, filmic color grading, and band-free sky dithering.
 
 ## Installation
-1. Download the latest `proton-2.0.0.hshader` from the [**Releases**](https://github.com/riskybob19/proton-shader/releases) page.
+1. Download `proton-2.0.0.hshader` from the [**Releases**](https://github.com/riskybob19/proton-shader/releases) page.
 2. Place it in your Horizon `shaderpacks` folder and select **Proton** in-game.
-3. **Recommended Minecraft setting:** Turn **Video Settings → Vignette: Off** so Proton's sRGB Spatiotemporal Blue Noise dithering produces completely band-free day and night skies.
+3. For the cleanest skies, set **Video Settings → Vignette: Off** in Minecraft.
 
 ## Requirements
 - **Horizon** (latest, Shader API `0.2`)
-- Works on any GPU supported by Horizon; hardware ray tracing is optional (used for RT reflections when enabled).
+- Works on any GPU supported by Horizon; hardware ray tracing is optional.
 
-## Asset Provenance & License
-- All shader code and procedural noise textures (`surface-noise.png`, `weather-noise.png`, `cloud-noise.png`) are 100% original work.
-- `galaxy.png` is resized from the public-domain [NASA SVS #4851](https://svs.gsfc.nasa.gov/4851) star map (credit: NASA/GSFC Scientific Visualization Studio / Ernie Wright).
+## Credits & License
+- Milky Way sky map adapted from the public-domain [NASA SVS #4851](https://svs.gsfc.nasa.gov/4851) star map (NASA/GSFC Scientific Visualization Studio / Ernie Wright).
 - Distributed under the [Proton Shaders License](LICENSE).
