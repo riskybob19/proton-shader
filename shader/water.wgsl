@@ -7,117 +7,274 @@ struct WaterSurface {
     height: f32,
     crest: f32,
     flow_slope: f32,
+    lost_var_uv: vec2<f32>,
+    swash: f32,
 }
 
-// Fast 2-octave wave height (2 fetches) for branchless single-step close-up parallax.
+struct ShoreInfo {
+    onshore_dir: vec2<f32>,
+    conf: f32,
+    steepness: f32,
+}
+
+struct WaveEvalResult {
+    slope: vec2<f32>,
+    height: f32,
+    crest: f32,
+    lost_var_uv: vec2<f32>,
+}
+
+const WATER_INV_TAU: f32 = 0.159154943;
+const WATER_SIMPLEX_F2: f32 = 0.366025404; // 0.5 * (sqrt(3) - 1)
+const WATER_SIMPLEX_G2: f32 = 0.211324865; // (3 - sqrt(3)) / 6
+
+// Precision-safe 2D -> 3D deterministic hash in [0, 1) (no sin() overflow at large world coords).
+fn water_hash32(p: vec2<f32>) -> vec3<f32> {
+    var p3 = fract(vec3(p.x, p.y, p.x) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += vec3(dot(p3, p3.yxz + vec3(33.33)));
+    return fract((p3.xxy + p3.yzz) * p3.zyx);
+}
+
+// Deliot-Heitz / Lutz (HPG 2024) variance-preserving 3-tap Simplex aperiodic texture blend.
+// Eliminates all visible tiling of surface_noise from any altitude while preserving contrast.
+fn water_aperiodic_noise(uv: vec2<f32>) -> vec4<f32> {
+    let q = uv * 1.35;
+    let s = (q.x + q.y) * WATER_SIMPLEX_F2;
+    let i = floor(q + vec2(s));
+    let t = (i.x + i.y) * WATER_SIMPLEX_G2;
+    let x0 = q - (i - vec2(t));
+    let i1 = select(vec2(0.0, 1.0), vec2(1.0, 0.0), x0.x > x0.y);
+    let x1 = x0 - i1 + vec2(WATER_SIMPLEX_G2);
+    let x2 = x0 - vec2(1.0 - 2.0 * WATER_SIMPLEX_G2);
+
+    let t0 = max(1.0 - 2.0 * dot(x0, x0), 0.0);
+    let t1 = max(1.0 - 2.0 * dot(x1, x1), 0.0);
+    let t2 = max(1.0 - 2.0 * dot(x2, x2), 0.0);
+    let w = vec3(t0 * t0, t1 * t1, t2 * t2);
+    let wn = w / max(w.x + w.y + w.z, 1e-4);
+
+    let o0 = water_hash32(i).xy;
+    let o1 = water_hash32(i + i1).xy;
+    let o2 = water_hash32(i + vec2(1.0, 1.0)).xy;
+
+    let s0 = textureSampleLevel(surface_noise, surface_noise_sampler, uv + o0, 0.0);
+    let s1 = textureSampleLevel(surface_noise, surface_noise_sampler, uv + o1, 0.0);
+    let s2 = textureSampleLevel(surface_noise, surface_noise_sampler, uv + o2, 0.0);
+
+    let blended = s0 * wn.x + s1 * wn.y + s2 * wn.z;
+    let vp_gain = inverseSqrt(max(dot(wn, wn), 0.25));
+    return clamp(vec4(0.5) + (blended - vec4(0.5)) * vp_gain, vec4(0.0), vec4(1.0));
+}
+
+// Seam-free manual bilinear sampler into a 128x128 JONSWAP+TMA FFT cascade in water_ocean.
+// Returns vec4(height_m, jacobian_convergence, dh_dx, dh_dz).
+fn water_fft_tile(pos_m: vec2<f32>, tile_x: i32, tile_len: f32) -> vec4<f32> {
+    let uv = (pos_m / tile_len) * 128.0 - vec2(0.5);
+    let base = vec2<i32>(floor(uv));
+    let f = fract(uv);
+    let x0 = base.x & 127;
+    let y0 = base.y & 127;
+    let x1 = (x0 + 1) & 127;
+    let y1 = (y0 + 1) & 127;
+    let s00 = textureLoad(water_ocean_previous, vec2<i32>(tile_x + x0, y0), 0);
+    let s10 = textureLoad(water_ocean_previous, vec2<i32>(tile_x + x1, y0), 0);
+    let s01 = textureLoad(water_ocean_previous, vec2<i32>(tile_x + x0, y1), 0);
+    let s11 = textureLoad(water_ocean_previous, vec2<i32>(tile_x + x1, y1), 0);
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+
+// Lutz et al. (HPG 2024) / Deliot-Heitz variance-preserving 3-tap hexagonal aperiodic FFT blend.
+// Uses constant-orientation random tile translations per hexagonal cell (zero world-coord
+// rotation -> zero moire/folding, exact gradient preservation, 100% aperiodic at any altitude).
+fn water_fft_hex_tile(pos_m: vec2<f32>, tile_x: i32, tile_len: f32) -> vec4<f32> {
+    let q = pos_m * (1.25 / tile_len);
+    let s = (q.x + q.y) * WATER_SIMPLEX_F2;
+    let i = floor(q + vec2(s));
+    let t = (i.x + i.y) * WATER_SIMPLEX_G2;
+    let x0 = q - (i - vec2(t));
+    let i1 = select(vec2(0.0, 1.0), vec2(1.0, 0.0), x0.x > x0.y);
+    let x1 = x0 - i1 + vec2(WATER_SIMPLEX_G2);
+    let x2 = x0 - vec2(1.0 - 2.0 * WATER_SIMPLEX_G2);
+
+    let t0 = max(1.0 - 2.0 * dot(x0, x0), 0.0);
+    let t1 = max(1.0 - 2.0 * dot(x1, x1), 0.0);
+    let t2 = max(1.0 - 2.0 * dot(x2, x2), 0.0);
+    let w = vec3(t0 * t0, t1 * t1, t2 * t2);
+    let wn = w / max(w.x + w.y + w.z, 1e-4);
+
+    let o0 = water_hash32(i).xy * tile_len;
+    let o1 = water_hash32(i + i1).xy * tile_len;
+    let o2 = water_hash32(i + vec2(1.0, 1.0)).xy * tile_len;
+
+    let s0 = water_fft_tile(pos_m + o0, tile_x, tile_len);
+    let s1 = water_fft_tile(pos_m + o1, tile_x, tile_len);
+    let s2 = water_fft_tile(pos_m + o2, tile_x, tile_len);
+
+    // Exact variance preservation (1 / sqrt(sum w_i^2)) prevents flat/blurry hex seams.
+    let vp_gain = inverseSqrt(max(dot(wn, wn), 0.33));
+    return (s0 * wn.x + s1 * wn.y + s2 * wn.z) * vp_gain;
+}
+
+// Fast 2-cascade FFT heightfield sample (Cascade 0 + Cascade 1) for 2-step steep wave parallax
+// synced 1:1 with the GPU Elfouhaily + TMA surface normals.
 fn water_wave_height_fast(coord: vec2<f32>, wave_direction: vec2<f32>, time: f32, flowing: bool) -> f32 {
-    let sine = select(-0.675490, 0.0, flowing);
-    let cosine = select(-0.737369, 1.0, flowing);
-    let wave_rotation = mat2x2<f32>(vec2(cosine, sine), vec2(-sine, cosine));
-    var direction = wave_direction;
-    let noise_base = select(coord + vec2(0.0, 0.25 * time), coord - wave_direction * (0.45 * time), flowing);
-    var noise_coord = noise_base * 0.007;
-
-    let n0 = textureSampleLevel(wave_noise, wave_noise_sampler, noise_coord, 0.0).r;
-    let c0 = 0.5 + 0.5 * sin(7.8469878 * time - 6.2831853 * (0.7 * dot(direction, coord) + 2.0 * n0));
-    var height = c0 * c0;
-
-    direction = wave_rotation * direction;
-    noise_coord *= 2.5;
-    let n1 = textureSampleLevel(wave_noise, wave_noise_sampler, noise_coord, 0.0).r;
-    let c1 = 0.5 + 0.5 * sin(6.4070387 * time - 4.1887902 * (1.19 * dot(direction, coord) + 2.0 * n1));
-    height += 0.5 * c1 * c1;
-    return height * (1.0 / 1.5);
+    let p = -coord;
+    let drift = select(vec2(0.0), wave_direction * (1.8 * time), flowing);
+    let c0 = water_fft_tile(p + drift, 0, 22.0).x;
+    let c1 = water_fft_tile(p + drift * 1.4, 128, 6.8).x;
+    return clamp(0.5 + (c0 * 1.15 + c1 * 1.45), 0.0, 1.0);
 }
 
-// Single fused 3-octave Belmu/Photon trochoidal gravity-wave evaluation with per-octave
-// Nyquist bandlimiting (Toksvig/Bruneton roughness conservation) and wind-gust modulation.
-fn water_wave_eval(coord: vec2<f32>, wave_direction: vec2<f32>, time: f32, flowing: bool, footprint: f32) -> vec4<f32> {
-    let sine = select(-0.675490, 0.0, flowing);
-    let cosine = select(-0.737369, 1.0, flowing);
-    let wave_rotation = mat2x2<f32>(vec2(cosine, sine), vec2(-sine, cosine));
-    var direction = wave_direction;
-    let noise_base = select(coord + vec2(0.0, 0.25 * time), coord - wave_direction * (0.45 * time), flowing);
-    var noise_coord = noise_base * 0.007;
+const WATER_WIND_X: f32 = 0.8660254;
+const WATER_WIND_Y: f32 = 0.5;
 
-    let nyq0 = 1.0 - smoothstep(0.32, 1.35, footprint);
-    let nyq1 = 1.0 - smoothstep(0.18, 0.85, footprint);
-    let nyq2 = 1.0 - smoothstep(0.08, 0.36, footprint);
+// 3-Cascade GPU 2D IFFT Elfouhaily (1997) + TMA Ocean Evaluator + Lutz (HPG 2024) Hex Blending:
+//   Cascade 0 [0..128):   L = 22.0 m (natural 3.4..22 m rolling swells, 3-tap hex aperiodic)
+//   Cascade 1 [128..256): L =  6.8 m (hero 0.87..3.4 m liquid wind waves, hex at mid-range)
+//   Cascade 2 [256..384): L =  2.1 m (crisp 0.24..0.87 m close-up gravity-capillary facets)
+fn water_wave_eval(coord: vec2<f32>, wave_direction: vec2<f32>, time: f32, flowing: bool,
+    footprint: f32, coastal_damp: f32, wind_val: f32, slope_gain: f32,
+    cap_gain: f32, do_capillary: bool) -> WaveEvalResult {
+    let dir0 = normalize(wave_direction + vec2(1e-5, 0.0));
+    let perp = vec2(-dir0.y, dir0.x);
 
-    let n0 = textureSampleLevel(wave_noise, wave_noise_sampler, noise_coord, 0.0).r;
-    let p0 = 7.8469878 * time - 6.2831853 * (0.7 * dot(direction, coord) + 2.0 * n0);
-    let c0 = 0.5 + 0.5 * sin(p0);
-    var grad = direction * (-4.3982297 * nyq0 * c0 * cos(p0));
-    var height = c0 * c0;
+    let p_world = -coord;
+    let p_fft = select(p_world, p_world + dir0 * (2.0 * time), flowing);
 
-    direction = wave_rotation * direction;
-    noise_coord *= 2.5;
-    let n1 = textureSampleLevel(wave_noise, wave_noise_sampler, noise_coord, 0.0).r;
-    let p1 = 6.4070387 * time - 4.1887902 * (1.19 * dot(direction, coord) + 2.0 * n1);
-    let c1 = 0.5 + 0.5 * sin(p1);
-    grad += direction * (-2.4923302 * nyq1 * c1 * cos(p1));
-    height += 0.5 * c1 * c1;
+    // Aperiodic cat's-paw wind-gust envelope (3-tap variance-preserving Simplex blend).
+    let drift_still = p_world - vec2(WATER_WIND_X, WATER_WIND_Y) * (0.30 * time);
+    let drift_flow = p_world - dir0 * (0.65 * time);
+    let group_drift = select(drift_still, drift_flow, flowing);
+    let env_lo = water_aperiodic_noise(group_drift * 0.0085);
+    let catspaw_raw = smoothstep(0.24, 0.78, env_lo.a);
+    let catspaw = mix(0.35, 1.32, catspaw_raw);
 
-    direction = wave_rotation * direction;
-    noise_coord *= 2.5;
-    let n2 = textureSampleLevel(wave_noise, wave_noise_sampler, noise_coord, 0.0).r;
-    let p2 = 5.2313252 * time - 2.7925268 * (2.023 * dot(direction, coord) + 2.0 * n2);
-    let c2 = 0.5 + 0.5 * sin(p2);
-    grad += direction * (-1.4123204 * nyq2 * c2 * cos(p2));
-    height += 0.25 * c2 * c2;
+    // Per-cascade Nyquist gates (calibrated to real pixel footprint -> Cascade 1 & 2 stay crisp
+    // throughout medium distance instead of dropping out early and leaving naked Cascade 0 blobs).
+    let nyq0 = 1.0 - smoothstep(0.45, 1.65, footprint);
+    let nyq1 = 1.0 - smoothstep(0.14, 0.52, footprint);
+    let nyq2 = 1.0 - smoothstep(0.048, 0.19, footprint);
 
-    let swell_uv = (noise_base + vec2(0.0, 0.1 * time)) * 0.001;
-    let swell = textureSampleLevel(wave_noise, wave_noise_sampler, swell_uv, 0.0).r;
-    let swell_env = max(0.4, 2.0 * swell - 0.5);
-    let gust_patch = mix(0.76, 1.18, smoothstep(0.24, 0.78, swell));
-    let swell_scale = swell_env * (1.0 / 1.75);
-    let crest = clamp(c0 * c0 * (0.65 + 0.35 * c1) * swell_env, 0.0, 1.0);
-    return vec4(grad * (swell_scale * gust_patch), height * swell_scale, crest);
+    let cd0 = mix(0.16, 1.0, coastal_damp);
+    let cd1 = mix(0.48, 1.0, coastal_damp);
+    let cd2 = mix(0.78, 1.0, coastal_damp);
+    let cd_cap = mix(0.82, 1.0, coastal_damp);
+
+    // Cascade 0 (L = 22.0 m): Lutz (HPG 2024) 3-tap hexagonal aperiodic blend (zero tiling!).
+    let s0 = water_fft_hex_tile(p_fft, 0, 22.0);
+
+    // Cascade 1 (L = 6.8 m): hero mid-scale liquid wind waves (hex-blended past close range).
+    var s1 = vec4(0.0);
+    if nyq1 > 0.001 {
+        if footprint > 0.10 {
+            s1 = water_fft_hex_tile(p_fft + vec2(3.7, -2.3), 128, 6.8);
+        } else {
+            s1 = water_fft_tile(p_fft + vec2(3.7, -2.3), 128, 6.8);
+        }
+    }
+
+    // Cascade 2 (L = 2.1 m): crisp close-up Elfouhaily gravity-capillary facets.
+    var s2 = vec4(0.0);
+    if nyq2 > 0.001 {
+        s2 = water_fft_tile(p_fft + vec2(-5.9, 6.4), 256, 2.1);
+    }
+
+    // Balanced multi-scale weights: Cascade 1 & 2 lead close/mid liquid texture while Cascade 0
+    // provides subtle rolling swells (no giant rounded medium-distance pillows).
+    let w0 = cd0 * nyq0 * 0.50;
+    let w1 = cd1 * nyq1 * 1.00;
+    let w2 = cd2 * nyq2 * 0.62 * mix(0.80, 1.18, catspaw_raw);
+    let slope_linear = s0.zw * w0 + s1.zw * w1 + s2.zw * w2;
+
+    let raw_height = s0.x * (cd0 * 1.15) + s1.x * (cd1 * 1.35) + s2.x * (cd2 * 0.50);
+    let h_norm = clamp(0.46 + raw_height * 1.65, 0.0, 1.0);
+    // Exact FFT Jacobian crest convergence (positive at pinching crests -> whitecaps & crest SSS).
+    let conv_total = s0.y * (cd0 * 0.75) + s1.y * (cd1 * 0.90) + s2.y * (cd2 * 0.28);
+    // Tessendorf (2001) choppy-wave chain-rule slope sharpening:
+    // horizontal displacement pinches crests (conv > 0 -> steeper peak) and widens troughs (conv < 0).
+    let chop_lambda = mix(0.18, 0.36, wind_val) * coastal_damp;
+    let chop_denom = max(1.0 - chop_lambda * clamp(conv_total, -1.2, 1.4), 0.58);
+    let slope_world = slope_linear / chop_denom;
+    let crest = clamp(smoothstep(0.10, 0.92, conv_total * 0.85 + max(raw_height, 0.0) * 1.05), 0.0, 1.0);
+
+    var total_slope = -slope_world * slope_gain;
+
+    // Analytical anisotropic LEADR / Cox-Munk slope variance handoff for sub-pixel FFT cascades.
+    let wind_rms = 0.068 + 0.062 * wind_val + 0.042 * frame.rain;
+    let sg2 = slope_gain * slope_gain * (wind_rms * wind_rms);
+    var var_uv = vec2(0.0);
+    var_uv += vec2(0.76, 0.24) * ((1.0 - nyq0 * nyq0) * (cd0 * cd0) * 0.38 * sg2);
+    var_uv += vec2(0.62, 0.38) * ((1.0 - nyq1 * nyq1) * (cd1 * cd1) * 0.42 * sg2);
+    var_uv += vec2(0.52, 0.48) * ((1.0 - nyq2 * nyq2) * (cd2 * cd2) * 0.20 * sg2);
+
+    // Subtle 2-band close-up capillary shimmer (soft & clean, never harsh high-freq noise).
+    let leeward_slope = clamp((slope_world.x * WATER_WIND_X + slope_world.y * WATER_WIND_Y) * 1.10, 0.0, 1.0);
+    let parasitic = 0.48 + 0.65 * crest + 0.35 * leeward_slope;
+    let cap_base = cap_gain * catspaw * cd_cap * parasitic * (0.50 + 0.62 * wind_val);
+
+    let cap_nyq0 = 1.0 - smoothstep(0.022, 0.085, footprint);
+    let cap_nyq1 = 1.0 - smoothstep(0.014, 0.055, footprint);
+    let ca0 = cap_base * 0.011;
+    let ca1 = cap_base * 0.007;
+
+    let cd_a = dir0 * 0.9511 + perp * 0.3090;
+    let cd_b = dir0 * 0.6691 - perp * 0.7431;
+
+    if do_capillary && cap_nyq0 > 0.001 {
+        let pa = 24.0 * dot(cd_a, coord) - fract(8.95 * time * WATER_INV_TAU) * TAU + 1.1;
+        total_slope -= cd_a * (cos(pa) * (0.80 + 0.20 * sin(pa)) * (ca0 * cap_nyq0));
+        if cap_nyq1 > 0.001 {
+            let pb = 36.0 * dot(cd_b, coord) - fract(11.15 * time * WATER_INV_TAU) * TAU + 2.6;
+            total_slope -= cd_b * (cos(pb) * (ca1 * cap_nyq1));
+        }
+    }
+
+    var_uv += vec2(0.86, 0.14) * ((1.0 - cap_nyq0 * cap_nyq0) * 0.5 * ca0 * ca0);
+    var_uv += vec2(0.45, 0.55) * ((1.0 - cap_nyq1 * cap_nyq1) * 0.5 * ca1 * ca1);
+
+    return WaveEvalResult(total_slope, h_norm, crest, var_uv);
 }
 
-// Warp broad wave crests in world space with wind-aligned non-commensurate
-// wavelengths so distant water rolls organically without egg-carton spots.
+// Lutz (HPG 2024) 3-tap hexagonal aperiodic distant Cascade 0 swells (zero aerial tiling).
 fn water_swell_slope(position: vec2<f32>, time: f32) -> vec2<f32> {
-    let broad = cloud_noise(position * 0.032);
-    let local = cloud_noise(position * 0.071 + vec2(17.3, -9.7));
-    let warp = vec2(broad.x - 0.5, local.x - 0.5);
-    let broad_gradient = broad.yz * 0.032;
-    let local_gradient = local.yz * 0.071;
-    let a = vec2(0.46, 0.24);
-    let b = vec2(-0.18, 0.62);
-    let c = vec2(0.31, -0.19);
-    let d = vec2(-0.26, -0.35);
-    let phase = vec4(dot(a, position), dot(b, position), dot(c, position), dot(d, position))
-        - time * vec4(0.95, 1.21, 0.74, 0.83)
-        + vec4(5.4 * warp.x, 4.1 * warp.y, 3.2 * (warp.x - warp.y), 2.8 * (warp.x + warp.y));
-    let crest = cos(phase) * vec4(0.75, 0.52, 0.42, 0.34);
-    return crest.x * (a + 5.4 * broad_gradient)
-        + crest.y * (b + 4.1 * local_gradient)
-        + crest.z * (c + 3.2 * (broad_gradient - local_gradient))
-        + crest.w * (d + 2.8 * (broad_gradient + local_gradient));
+    return -water_fft_hex_tile(position, 0, 22.0).zw;
 }
 
-// Animated concentric raindrop impact rings on water surfaces during rain.
-fn water_rain_ripple_slope(world_xz: vec2<f32>) -> vec2<f32> {
-    let scaled = world_xz * 1.25;
-    let cell = floor(scaled);
-    let local = fract(scaled) - 0.5;
-    let h1 = fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453);
-    let h2 = fract(sin(dot(cell, vec2(269.5, 183.3))) * 43758.5453);
-    let phase = fract(frame.time * 1.45 + h1);
-    let center = (vec2(h1, h2) - 0.5) * 0.45;
+// Single dispersive capillary raindrop ring packet (shorter capillary waves lead ahead of wake).
+fn water_rain_ring_layer(p: vec2<f32>, rate: f32, seed: vec2<f32>) -> vec2<f32> {
+    let cell = floor(p);
+    let local = fract(p) - 0.5;
+    let h1 = fract(sin(dot(cell + seed, vec2(127.1, 311.7))) * 43758.5453);
+    let h2 = fract(sin(dot(cell + seed, vec2(269.5, 183.3))) * 43758.5453);
+    let phase = fract(frame.time * rate + h1);
+    let center = (vec2(h1, h2) - 0.5) * 0.44;
     let delta = local - center;
     let dist = length(delta);
-    let radius = phase * 0.46;
-    let dr = (dist - radius) * 24.0;
-    let om_phase = 1.0 - phase;
-    let ring = exp(-dr * dr) * om_phase * om_phase;
-    let wave = sin((dist - radius) * 36.0) * ring;
-    return delta / max(dist, 0.02) * (wave * 0.14);
+    let radius = phase * 0.47;
+    let offset = dist - radius;
+    let env_arg = offset * 20.0;
+    let om = 1.0 - phase;
+    let ring = exp(-env_arg * env_arg) * om * om * smoothstep(0.0, 0.08, phase);
+    // Capillary dispersion chirp: leading edge has higher spatial frequency than trailing wake.
+    let chirp = 32.0 + 18.0 * clamp(offset * 5.0, -0.4, 1.0);
+    let wave = sin(offset * chirp) * ring;
+    return delta / max(dist, 0.02) * (wave * 0.13);
+}
+
+// Dual rotated incommensurate layers of dispersive concentric raindrop impact rings.
+fn water_rain_ripple_slope(world_xz: vec2<f32>) -> vec2<f32> {
+    let r0 = water_rain_ring_layer(world_xz * 1.18, 1.38, vec2(0.0, 0.0));
+    let q = world_xz * 1.67 + vec2(11.3, 7.9);
+    let p1 = vec2(0.7986 * q.x + 0.6018 * q.y, -0.6018 * q.x + 0.7986 * q.y);
+    let r1_local = water_rain_ring_layer(p1, 1.62, vec2(19.7, 31.3));
+    let r1 = vec2(0.7986 * r1_local.x - 0.6018 * r1_local.y,
+                  0.6018 * r1_local.x + 0.7986 * r1_local.y);
+    return r0 + r1 * 0.82;
 }
 
 fn water_wave_normal(input: MaterialInput, view_ray: vec3<f32>, distance: f32,
-    detail: vec2<f32>, footprint: f32, coastal_damp: f32) -> WaterSurface {
+    detail: vec2<f32>, footprint: f32, coastal_damp: f32, vertical_depth: f32,
+    shore: ShoreInfo) -> WaterSurface {
     let flat = input.normal;
     let side = input.face >= 2u;
     let flow_slope = select(select(0.0, clamp(1.0 - flat.y, 0.0, 1.0), flat.y > 0.05), 1.0, side);
@@ -125,26 +282,35 @@ fn water_wave_normal(input: MaterialInput, view_ray: vec3<f32>, distance: f32,
     let incidence = abs(dot(view_ray, flat));
     let fade = detail.x;
     if wave_strength <= 0.0 {
-        return WaterSurface(flat, default_dir, 0.0, 0.0, flow_slope);
+        return WaterSurface(flat, default_dir, 0.0, 0.0, flow_slope, vec2(0.0), 0.0);
     }
     let world = input.position + frame.camera_position;
     let sky = clamp(input.light.y, 0.0, 1.0);
-    // Beaufort wind scaling + TMA finite-depth coastal wave attenuation (calm shallows,
-    // full rolling swells in deep open water).
-    let wind_scale = mix(0.55, 0.65 + 0.75 * weather_wind() + 0.35 * frame.rain, sky * (2.0 - sky))
-        * mix(0.28, 1.0, coastal_damp);
-    // Keep broad ripples after the fine wave detail falls below screen resolution.
+    let wind_val = weather_wind();
+    let sky_open = sky * (2.0 - sky);
+    // Beaufort wind scaling; depth damping is applied per-octave inside water_wave_eval so
+    // shallow beaches keep crisp shoreline wavelets while long swells damp physically.
+    let wind_scale = mix(0.48, 0.68 + 0.78 * wind_val + 0.35 * frame.rain, sky_open);
+
+    // Gentle distant swells ONLY after near-field FFT cascades fade out (zero double-counting!).
     var swell_slope = vec3(0.0);
-    if abs(flat.y) > 0.99 && detail.y > 0.0 {
+    let far_blend = (1.0 - fade) * detail.y;
+    let swell_amp = wave_strength * 0.22 * mix(0.25, 1.0, sky_open) * mix(0.18, 1.0, coastal_damp);
+    if abs(flat.y) > 0.99 && far_blend > 0.005 {
         let slope = water_swell_slope(world.xz, frame.time);
-        swell_slope = vec3(slope.x, 0.0, slope.y) * sign(flat.y) * wave_strength
-            * 0.024 * wind_scale * detail.y;
+        swell_slope = vec3(slope.x, 0.0, slope.y) * sign(flat.y) * (swell_amp * far_blend);
     }
+    let swell_lost_var = (swell_amp * swell_amp * 0.04) * (1.0 - detail.y * detail.y);
+
     if fade <= 0.0 {
+        // Far horizon: analytical LEADR variance from unresolved gravity + capillary spectrum.
+        let far_rms = wave_strength * (0.068 + 0.048 * wind_val + 0.068 * frame.rain) * mix(0.45, 1.0, coastal_damp);
+        let far_var_uv = vec2(far_rms * far_rms * 1.24, far_rms * far_rms * 0.76) + vec2(swell_lost_var);
         let swell_normal = normalize(flat + swell_slope);
         let safe_swell = select(flat, swell_normal, dot(-view_ray, swell_normal) > 0.001);
-        return WaterSurface(safe_swell, default_dir, 0.0, 0.0, flow_slope);
+        return WaterSurface(safe_swell, default_dir, 0.0, 0.0, flow_slope, far_var_uv, 0.0);
     }
+
     let axis_u = select(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0), input.face >= 4u);
     let axis_v = select(vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0), side);
     var coord = -vec2(dot(world, axis_u), dot(world, axis_v));
@@ -162,61 +328,59 @@ fn water_wave_normal(input: MaterialInput, view_ray: vec3<f32>, distance: f32,
     }
     let world_wave_dir = select(default_dir, normalize(flat.xz * normal_sign + vec2(1e-5, 0.0)), !side && abs(flat.y) < 0.99);
 
-    let time = frame.time * select(0.5, 0.7, flowing);
-    if water_parallax && distance < 18.0 && incidence > 0.09 {
-        let parallax_fade = 1.0 - smoothstep(10.0, 18.0, distance);
+    let time = frame.time * select(0.54, 0.85, flowing);
+    let near_calm = mix(0.62, 1.0, smoothstep(4.0, 26.0, distance));
+    if water_parallax && distance < 20.0 && incidence > 0.08 {
+        // 2-step steep FFT wave parallax so crests rise above troughs without distorting submerged steps.
+        let parallax_fade = 1.0 - smoothstep(10.0, 20.0, distance);
         let tangent_view = vec2(dot(view_ray, axis_u), dot(view_ray, axis_v));
-        let h_fast = water_wave_height_fast(coord, direction, time, flowing);
-        coord += tangent_view * ((h_fast - 0.38) * (0.085 * wave_strength * parallax_fade / max(incidence, 0.22)));
+        let p_scale = 0.042 * near_calm * wave_strength * parallax_fade
+            * mix(0.20, 1.0, coastal_damp) / max(incidence, 0.25);
+        let h0 = water_wave_height_fast(coord, direction, time, flowing);
+        coord += tangent_view * ((h0 - 0.46) * p_scale);
+        let h1 = water_wave_height_fast(coord, direction, time, flowing);
+        coord += tangent_view * ((h1 - h0) * (p_scale * 0.55));
     }
-    let wave = water_wave_eval(coord, direction, time, flowing, footprint);
-    let slope = wave.xy;
-    let still_strength = mix(0.014, (0.038 + 0.032 * frame.rain) * wind_scale, sky * (2.0 - sky));
-    let influence = select(still_strength, 0.105, flowing) * (2.0 * wave_strength);
-    var ripple = axis_u * slope.x + axis_v * slope.y;
-    // Analytic dispersive gravity-capillary micro-wave cascade (omega = sqrt(g*k + gamma/rho * k^3),
-    // Horvath directional spread, crest-coupled parasitic capillaries, per-band Nyquist cutoff).
+
+    // Physical JONSWAP+TMA slope scaling, gently calmed near the player and ramped to full strength further out.
+    let still_gain = mix(0.28, 1.0, sky_open) * near_calm;
+    let slope_gain = select(still_gain, 1.05, flowing) * wave_strength;
+    let cap_gain = select(wave_strength * mix(0.26, 0.65, sky_open) * near_calm, 0.0, side);
+    let do_cap = !side && distance < 22.0 && footprint < 0.09;
+
+    let wave = water_wave_eval(coord, direction, time, flowing, footprint, coastal_damp,
+        wind_val, slope_gain, cap_gain, do_cap);
+    var total_var_uv = wave.lost_var_uv + vec2(swell_lost_var);
+
+    var ripple = axis_u * wave.slope.x + axis_v * wave.slope.y;
     var extra_slope = vec3(0.0);
-    if !side && distance < 14.0 && footprint < 0.18 {
-        let cap_dist = 1.0 - smoothstep(4.5, 14.0, distance);
-        let crest_couple = 0.65 + 0.70 * clamp(wave.z, 0.0, 1.0);
-        let cap_amp = cap_dist * wave_strength * (0.42 + 0.65 * weather_wind())
-            * mix(0.55, 1.0, coastal_damp) * crest_couple;
-        // Per-wavelength Nyquist gates (k * footprint < pi) keep every harmonic shimmer-free.
-        let n_a = 1.0 - smoothstep(0.045, 0.17, footprint);
-        let n_b = 1.0 - smoothstep(0.030, 0.12, footprint);
-        let n_c = 1.0 - smoothstep(0.018, 0.075, footprint);
-        let n_d = 1.0 - smoothstep(0.010, 0.045, footprint);
-        // 4 Hasselmann/Horvath-spread directions around wind axis with exact dispersion speeds.
-        let da = vec2(0.951, 0.309);
-        let db = vec2(0.669, -0.743);
-        let dc = vec2(0.139, 0.990);
-        let dd = vec2(-0.545, 0.839);
-        let warp = wave.z * 1.15;
-        let pa = dot(world.xz, da) * 10.5 - frame.time * 3.8 + warp;
-        let pb = dot(world.xz, db) * 15.2 - frame.time * 4.7 - warp * 0.7;
-        let pc = dot(world.xz, dc) * 23.1 - frame.time * 6.1 + warp * 0.5;
-        let pd = dot(world.xz, dd) * 34.0 - frame.time * 8.2;
-        // Phillips k^-3 slope-spectrum rolloff with gentle trochoidal crest modulation.
-        let ga = da * (cos(pa) * (0.70 + 0.30 * sin(pa)) * (1.00 * n_a));
-        let gb = db * (cos(pb) * (0.75 + 0.25 * sin(pb)) * (0.68 * n_b));
-        let gc = dc * (cos(pc) * (0.44 * n_c));
-        let gd = dd * (cos(pd) * (0.28 * n_d));
-        let cap_grad = (ga + gb + gc + gd) * (0.022 * cap_amp);
-        extra_slope += axis_u * cap_grad.x + axis_v * cap_grad.y;
+    // Smooth shoreline swash pulse for synchronized waterline foam (no aliased depth-step normal folding).
+    let swash_crest = select(
+        0.0,
+        (0.5 + 0.5 * sin(fract(0.95 * frame.time * WATER_INV_TAU) * TAU + dot(world.xz, vec2(0.45, 0.35))))
+            * (1.0 - smoothstep(0.05, 0.45, vertical_depth)),
+        !flowing && vertical_depth < 0.5,
+    );
+
+    if !side && frame.rain > 0.0 && sky > 0.72 {
+        let rain_sky = frame.rain * smoothstep(0.72, 0.95, sky);
+        let rain_nyq = (1.0 - smoothstep(0.035, 0.15, footprint)) * (1.0 - smoothstep(16.0, 30.0, distance));
+        if rain_nyq > 0.005 {
+            let splash = water_rain_ripple_slope(world.xz);
+            extra_slope += (axis_u * splash.x + axis_v * splash.y) * (rain_sky * rain_nyq * 1.45);
+        }
+        let rain_rms = 0.095 * rain_sky;
+        total_var_uv += vec2(rain_rms * rain_rms * (1.0 - rain_nyq * rain_nyq));
     }
-    if !side && frame.rain > 0.0 && sky > 0.75 && distance < 26.0 {
-        let rain_fade = frame.rain * (1.0 - smoothstep(14.0, 26.0, distance)) * smoothstep(0.75, 0.95, sky);
-        let splash = water_rain_ripple_slope(world.xz) + water_rain_ripple_slope(world.xz + vec2(13.7, 8.3));
-        extra_slope += (axis_u * splash.x + axis_v * splash.y) * (rain_fade * 1.4);
-    }
+
     let tangent_ripple = ripple - flat * dot(flat, ripple);
     let tangent_extra = extra_slope - flat * dot(flat, extra_slope);
-    let normal = normalize(flat + swell_slope + (tangent_ripple * influence + tangent_extra) * normal_sign);
+    let normal = normalize(flat + swell_slope + (tangent_ripple + tangent_extra) * normal_sign);
     // Extreme grazing angles can place the perturbed surface behind the eye ray.
     let safe_normal = select(flat, normal, dot(-view_ray, normal) > 0.001);
-    let crest_fade = fade * mix(0.45, 1.0, coastal_damp) * min(wave_strength, 1.0);
-    return WaterSurface(safe_normal, world_wave_dir, wave.z * crest_fade, wave.w * crest_fade, flow_slope);
+    let crest_fade = fade * mix(0.42, 1.0, coastal_damp) * min(wave_strength, 1.0);
+    return WaterSurface(safe_normal, world_wave_dir, wave.height * crest_fade,
+        wave.crest * crest_fade, flow_slope, total_var_uv, swash_crest);
 }
 
 const WATER_IOR: f32 = 1.333;
@@ -287,7 +451,7 @@ fn water_light_visibility(position: vec3<f32>, normal: vec3<f32>) -> f32 {
     if vis > 0.01 && cached_distant_shadows && frame.light_direction.y > 0.0005 {
         let prev_hf_anc = hf_anchor(frame.camera_position.xz - frame.camera_motion.xz);
         let d_start = select(4.0, hf_shadow_map_exit(position, frame.light_direction, 88.0, 4.0), sm_active);
-        let hf_occ = hf_trace_occlusion(world_volumes_previous, scattering_atlas_sampler, prev_hf_anc,
+        let hf_occ = hf_trace_occlusion(world_volumes_previous, cloud_noise_atlas_sampler, prev_hf_anc,
             frame.camera_position + position + vec3(0.0, 0.35, 0.0), d_start, 400.0, 10u, 0.5, 0.85, 1.0);
         vis *= 1.0 - hf_occ;
     }
@@ -302,7 +466,7 @@ fn water_refracted_sample(input: MaterialInput, pixel: vec2<i32>, size: vec2<i32
         return original;
     }
 
-    // Like Photon, only the ripple displaces the background. Comparing the
+    // Only the ripple normal displaces the refracted background. Comparing the
     // two refracted rays keeps the air/water index and removes the flat bend.
     let flat_ray = refract(view_ray, input.normal, eta);
     let wavy_ray = refract(view_ray, normal, eta);
@@ -709,13 +873,13 @@ fn water_heightfield_reflection(origin: vec3<f32>, ray: vec3<f32>, start_dist: f
             break;
         }
         let hf_uv = vec2(uv.x, uv.y * uv_y_scale);
-        let hf = textureSampleLevel(world_volumes_previous, scattering_atlas_sampler, hf_uv, 0.0);
+        let hf = textureSampleLevel(world_volumes_previous, cloud_noise_atlas_sampler, hf_uv, 0.0);
         if hf.g > 0.45 && hf.r > p_w.y + 3.0 {
             let snow_w = smoothstep(118.0, 144.0, hf.r);
             let mtn_albedo = mix(vec3(0.036, 0.052, 0.034), vec3(0.26, 0.29, 0.33), snow_w);
             let sun_term = direct_atmosphere_light() * (max(frame.light_direction.y, 0.0) * 0.18);
-            let sky_term = photon_ambient_irradiance() * 0.52;
-            let lit = (mtn_albedo / PHOTON_PI) * (sun_term + sky_term);
+            let sky_term = sky_ambient_irradiance() * 0.52;
+            let lit = (mtn_albedo / PI) * (sun_term + sky_term);
             let fogged = reflected_aerial_color(lit, ray, d * 0.85, sky_access);
             let dist_in = smoothstep(64.0, 132.0, d);
             let crest_soft = smoothstep(3.0, 14.0, hf.r - p_w.y);
@@ -780,29 +944,58 @@ fn caustic_web_rgb(coord: vec2<f32>, disp_r: vec2<f32>, disp_b: vec2<f32>, t: f3
     return web1 * 0.78 + vec3(web2 * 0.24);
 }
 
-// Physically accurate analytic water caustics with Snell's-law RGB Cauchy chromatic
-// dispersion, energy-conserving focus/trough balance, and depth-dependent focal envelope.
+// Combined live FFT surface slope (Cascade 1 + Cascade 2) for exact optical caustic focusing.
+fn caustic_fft_slope(p: vec2<f32>) -> vec2<f32> {
+    let s1 = water_fft_tile(p + vec2(3.7, -2.3), 128, 6.8).zw;
+    let s2 = water_fft_tile(p + vec2(-5.9, 6.4), 256, 2.1).zw;
+    return s1 * 0.90 + s2 * 1.05;
+}
+
+// Exact 2x2 optical ray-bundle Jacobian determinant I(x, d) = 1 / sqrt(det(I + d*beta*H)^2 + soft^2)
+// with physical paraxial Snell factor beta = (1 - 1/1.333) = 0.25 and solar 0.53-deg disc blur.
+fn caustic_fft_jacobian(p: vec2<f32>, depth: f32) -> f32 {
+    let eps = 0.08;
+    let inv_eps = 1.0 / eps;
+    let s0 = caustic_fft_slope(p);
+    let sx = caustic_fft_slope(p + vec2(eps, 0.0));
+    let sz = caustic_fft_slope(p + vec2(0.0, eps));
+
+    let hxx = (sx.x - s0.x) * inv_eps;
+    let hxz = (sz.x - s0.x) * inv_eps;
+    let hzx = (sx.y - s0.y) * inv_eps;
+    let hzz = (sz.y - s0.y) * inv_eps;
+
+    let scale = min(depth, 5.0) * 0.25;
+    let j00 = 1.0 + scale * hxx;
+    let j01 = scale * hxz;
+    let j10 = scale * hzx;
+    let j11 = 1.0 + scale * hzz;
+    let det = j00 * j11 - j01 * j10;
+
+    let soft = 0.22 + 0.050 * depth;
+    return 1.0 / sqrt(det * det + soft * soft);
+}
+
+// Physically coupled FFT ray-bundle Jacobian water caustics with Snell's-law RGB Cauchy
+// chromatic dispersion (Pope & Fry IORs 1.320 / 1.334 / 1.352) and energy-conserving balance.
 fn caustic_pattern(position: vec3<f32>, depth: f32) -> vec3<f32> {
-    let contrast = wave_strength * smoothstep(0.03, 0.28, depth)
-        * (1.0 - smoothstep(8.5, 13.5, depth)) * (1.0 - smoothstep(22.0, 56.0, length(position)));
+    let contrast = wave_strength * smoothstep(0.04, 0.28, depth)
+        * (1.0 - smoothstep(8.0, 13.0, depth)) * (1.0 - smoothstep(22.0, 52.0, length(position)));
     if contrast <= 0.0 {
         return vec3(0.0);
     }
     let world = frame.camera_position + position;
-    let t = frame.time * 0.52;
-    // Sharpest filaments in the 0.3..3.0m shallow focal zone; softly defocus deeper down.
-    let depth_sharp = 1.0 - smoothstep(2.0, 10.5, depth);
-
-    // Physical RGB Cauchy dispersion (red bends least, blue bends most along the sun ray).
-    let disp_depth = min(depth, 4.5);
+    let disp_depth = min(depth, 4.0);
     let base_g = world.xz + caustic_ray_offset(depth, 1.0 / 1.334);
     let disp_r = (caustic_ray_offset(disp_depth, 1.0 / 1.320) - caustic_ray_offset(disp_depth, 1.0 / 1.334)) * 1.35;
     let disp_b = (caustic_ray_offset(disp_depth, 1.0 / 1.352) - caustic_ray_offset(disp_depth, 1.0 / 1.334)) * 1.35;
 
-    let raw = caustic_web_rgb(base_g, disp_r, disp_b, t, depth_sharp);
-    let gain = clamp(raw * 2.35 - vec3(0.28), vec3(-0.32), vec3(1.85));
-    let wind_contrast = mix(0.85, 1.18, weather_wind());
-    let atten = min(1.35 * contrast * wind_contrast, 1.15) * exp(-0.11 * depth) * (1.0 - 0.75 * frame.rain);
+    let ir = caustic_fft_jacobian(base_g + disp_r, depth);
+    let ig = caustic_fft_jacobian(base_g, depth);
+    let ib = caustic_fft_jacobian(base_g + disp_b, depth);
+
+    let gain = clamp(vec3(ir, ig, ib) - vec3(1.0), vec3(-0.35), vec3(1.65));
+    let atten = min(1.15 * contrast, 1.10) * exp(-0.11 * depth) * (1.0 - 0.75 * frame.rain);
     return gain * atten;
 }
 
@@ -898,10 +1091,31 @@ fn water_rough_fresnel(incidence: f32, sigma: f32, exact_fresnel: f32) -> f32 {
     return clamp(mix(exact_fresnel, max(rough_f, 0.02037), w), 0.02, 0.98);
 }
 
-// Anisotropic Cox-Munk dual-lobe GGX sun/moon glitter column aligned with wave propagation.
+// Single mip-pyramid level of Chermain-style procedural sub-pixel water micro-sparkle.
+fn water_glint_lod_level(p_drift: vec2<f32>, cell_scale: f32, h_t: f32, h_b: f32,
+    normal_half: f32, sigma_uv: vec2<f32>, micro_a2: f32) -> f32 {
+    let q = p_drift * cell_scale;
+    let cell = floor(q);
+    let h0 = water_hash32(cell);
+    // Smooth temporal phase blend so sub-pixel glints gently twinkle rather than freezing or strobing.
+    let t_phase = frame.time * 1.45 + h0.z * 6.2831853;
+    let t_idx = floor(t_phase);
+    let t_f = fract(t_phase);
+    let t_blend = t_f * t_f * (3.0 - 2.0 * t_f);
+    let ha = water_hash32(cell + vec2(t_idx * 17.3, -t_idx * 11.7));
+    let hb = water_hash32(cell + vec2((t_idx + 1.0) * 17.3, -(t_idx + 1.0) * 11.7));
+    let m = (mix(ha.xy, hb.xy, t_blend) - vec2(0.5)) * (2.35 * sigma_uv);
+    let du = h_t - m.x * normal_half;
+    let dv = h_b - m.y * normal_half;
+    return exp(-(du * du + dv * dv) / max(2.0 * micro_a2, 1e-5));
+}
+
+// Anisotropic LEADR / Cox-Munk dual-lobe GGX sun/moon glitter column + Chermain-style
+// procedural sub-pixel micro-sparkle BRDF: razor-sharp resolved close-up facets transition
+// seamlessly into twinkling sub-pixel diamond sparkles inside the Cox-Munk glitter column.
 fn water_compute_glint(normal: vec3<f32>, view_ray: vec3<f32>, sunlight: vec3<f32>,
-    surface_distance: f32, lost_variance: f32, optical_fresnel: f32, lit_water: f32,
-    wave_dir: vec2<f32>) -> vec3<f32> {
+    surface_distance: f32, lost_var_uv: vec2<f32>, optical_fresnel: f32, lit_water: f32,
+    wave_dir: vec2<f32>, world_xz: vec2<f32>, footprint: f32) -> vec3<f32> {
     if lit_water <= 0.0 {
         return vec3(0.0);
     }
@@ -920,18 +1134,45 @@ fn water_compute_glint(normal: vec3<f32>, view_ray: vec3<f32>, sunlight: vec3<f3
     let h_b2 = h_b * h_b;
     let h_n2 = normal_half * normal_half;
 
-    let core_w = 0.030 + 0.035 * frame.rain;
-    let broad_w = 0.095 + 0.07 * frame.rain;
-    let dist_rough = 0.0005 * smoothstep(20.0, 95.0, surface_distance);
-    let a2_core = core_w * core_w + lost_variance + dist_rough;
-    let a2_broad = broad_w * broad_w + lost_variance + dist_rough;
-    let denom_core = h_t2 / (a2_core * 1.6384) + h_b2 / (a2_core * 0.6084) + h_n2;
-    let denom_broad = h_t2 / (a2_broad * 1.4884) + h_b2 / (a2_broad * 0.6724) + h_n2;
-    let dist_core = 1.0 / max(PHOTON_PI * a2_core * denom_core * denom_core, 0.0001);
-    let dist_broad = 1.0 / max(PHOTON_PI * a2_broad * denom_broad * denom_broad, 0.0001);
-    let glint_fresnel = mix(0.25, 1.0, optical_fresnel);
-    let raw_spec = 0.022 * dist_core + 0.016 * dist_broad;
-    let spec = raw_spec / (1.0 + 0.45 * raw_spec);
+    let core_w = 0.013 + 0.022 * frame.rain;
+    let broad_w = 0.052 + 0.048 * frame.rain;
+    let dist_rough = 0.00025 * smoothstep(24.0, 105.0, surface_distance);
+    let a2_core_u = core_w * core_w + lost_var_uv.x * 1.25 + dist_rough;
+    let a2_core_v = core_w * core_w + lost_var_uv.y * 0.85 + dist_rough;
+    let a2_broad_u = broad_w * broad_w + lost_var_uv.x * 1.45 + dist_rough;
+    let a2_broad_v = broad_w * broad_w + lost_var_uv.y * 0.95 + dist_rough;
+
+    let denom_core = h_t2 / a2_core_u + h_b2 / a2_core_v + h_n2;
+    let denom_broad = h_t2 / a2_broad_u + h_b2 / a2_broad_v + h_n2;
+    let norm_core = sqrt(a2_core_u * a2_core_v);
+    let norm_broad = sqrt(a2_broad_u * a2_broad_v);
+    let dist_core = 1.0 / max(PI * norm_core * denom_core * denom_core, 0.00004);
+    let dist_broad = 1.0 / max(PI * norm_broad * denom_broad * denom_broad, 0.0001);
+
+    // Chermain-style procedural sub-pixel micro-sparkle strictly masked inside the Cox-Munk column.
+    var sparkle = 0.0;
+    let var_avg = 0.5 * (lost_var_uv.x + lost_var_uv.y);
+    let sparkle_fade = smoothstep(0.0003, 0.0025, var_avg)
+        * smoothstep(5.0, 16.0, surface_distance)
+        * (1.0 - smoothstep(130.0, 240.0, surface_distance))
+        * (1.0 - 0.85 * frame.rain);
+    if sparkle_fade > 0.01 && dist_broad > 0.25 {
+        let lod = log2(max(footprint * 2.2, 0.0625));
+        let lod0 = floor(lod);
+        let lod_f = fract(lod);
+        let scale0 = exp2(-lod0);
+        let p_drift = world_xz - wave_dir * (0.28 * frame.time);
+        let sigma_uv = sqrt(max(lost_var_uv, vec2(1e-5)));
+        let micro_a2 = max(0.00035, var_avg * 0.14);
+        let g0 = water_glint_lod_level(p_drift, scale0, h_t, h_b, normal_half, sigma_uv, micro_a2);
+        let g1 = water_glint_lod_level(p_drift, scale0 * 0.5, h_t, h_b, normal_half, sigma_uv, micro_a2);
+        let g_peak = mix(g0, g1, lod_f);
+        sparkle = g_peak * g_peak * min(dist_broad, 6.0) * (0.38 * sparkle_fade);
+    }
+
+    let glint_fresnel = mix(0.22, 1.0, optical_fresnel);
+    let raw_spec = 0.024 * dist_core + 0.0055 * dist_broad + sparkle;
+    let spec = raw_spec / (1.0 + 0.14 * raw_spec);
     return sunlight * (spec * normal_light * lit_water * glint_fresnel);
 }
 
@@ -1013,10 +1254,12 @@ fn water_underwater_resolve(input: MaterialInput, normal: vec3<f32>, view_ray: v
 struct WaterJerlov {
     extinction: vec3<f32>,
     scatter_albedo: vec3<f32>,
+    ms_albedo: vec3<f32>,
     cdom: f32,
 }
 
-// Unified Jerlov Oceanic I..III -> Coastal 1C..7C above-water optics matching underwater_fog.wgsl.
+// Unified Jerlov Oceanic I..III -> Coastal 1C..7C above-water optics + Monzon et al. (EG 2024)
+// analytical multi-scattering RTE diffuse volume return.
 fn water_jerlov_optics(biome_tint: vec3<f32>) -> WaterJerlov {
     var turbidity = 0.22;
     var cdom = 0.14;
@@ -1042,7 +1285,8 @@ fn water_jerlov_optics(biome_tint: vec3<f32>) -> WaterJerlov {
         1.02 + 0.08 * cdom,
         1.16 - 0.30 * cdom,
     );
-    let biome_delta = log(vec3(0.1245, 0.1797, 0.7108) / biome_tint);
+    // Relative chromatic shift anchored to Pope & Fry (1997) / Jerlov Type IB oceanic reference.
+    let biome_delta = log(vec3(0.18, 0.34, 0.52) / max(biome_tint, vec3(0.01)));
     // Scale camera-leg absorption by 0.68 since water_receiver_light already attenuates the sun-to-bed leg:
     // keeps 0.5..3.5m shallows luminous and readable while deeper water smoothly deepens into rich ocean navy.
     let extinction = max(jerlov_a * 0.68 + jerlov_b + select(vec3(0.0), 0.06 * biome_delta, biome_water_tint), vec3(0.024));
@@ -1050,34 +1294,80 @@ fn water_jerlov_optics(biome_tint: vec3<f32>) -> WaterJerlov {
     let scatter_albedo = mix(single_scatter,
         clamp(biome_tint * vec3(0.11, 0.18, 0.16), vec3(0.014), vec3(0.18)),
         select(0.0, 0.30, biome_water_tint));
-    return WaterJerlov(extinction, scatter_albedo, cdom);
+    // Analytical multi-scattering RTE diffuse return: b / sqrt(a * (a + 0.35*b)) lifts sunlit
+    // turquoise/cyan mid-depth water while preserving deep sapphire absorption in abyssal ocean.
+    let ms_denom = max(sqrt(jerlov_a * (jerlov_a + jerlov_b * 0.35)), vec3(0.02));
+    let ms_raw = clamp((jerlov_b / ms_denom) * 0.28, vec3(0.012), vec3(0.30));
+    let ms_albedo = mix(ms_raw,
+        clamp(biome_tint * vec3(0.14, 0.26, 0.24), vec3(0.012), vec3(0.26)),
+        select(0.0, 0.28, biome_water_tint));
+    return WaterJerlov(extinction, scatter_albedo, ms_albedo, cdom);
 }
 
-// Unified 3-source foam: soft shoreline meniscus, storm crest whitecaps, and
-// Valve dual-phase rapids & waterfall whitewater (strictly Nyquist-faded against grazing grain).
+// Reconstruct vertical water depth at a neighboring screen pixel for coastal slope probing.
+fn water_tap_vdepth(px: vec2<i32>, size: vec2<i32>, water_y: f32, fallback: f32) -> f32 {
+    let clamped = clamp(px, vec2<i32>(0), size - vec2<i32>(1));
+    let d = water_opaque_depth(clamped);
+    if d <= 0.0 {
+        return fallback;
+    }
+    let bv = water_view_position(water_ndc(clamped, size), d);
+    let fy = (frame.view_inverse * vec4(bv, 1.0)).y;
+    return max(water_y - fy, 0.0);
+}
+
+// 4-tap screen-space depth gradient mapped into world XZ via exact inverse Jacobian [w_dx, w_dy]^-1.
+// Yields onshore direction (for Snell coastal wave refraction + swash) and steepness (beach vs cliff/pier/boat).
+fn water_shoreline_probe(pixel: vec2<i32>, size: vec2<i32>, water_y: f32, center_depth: f32,
+    w_dx: vec2<f32>, w_dy: vec2<f32>, footprint: f32) -> ShoreInfo {
+    let det = w_dx.x * w_dy.y - w_dx.y * w_dy.x;
+    if abs(det) < 1e-6 {
+        return ShoreInfo(vec2(0.0, 1.0), 0.0, 0.0);
+    }
+    let stride = clamp(i32(4.0 / max(footprint * 6.0, 0.5)), 2, 5);
+    let dr = water_tap_vdepth(pixel + vec2<i32>(stride, 0), size, water_y, center_depth);
+    let dl = water_tap_vdepth(pixel - vec2<i32>(stride, 0), size, water_y, center_depth);
+    let dd = water_tap_vdepth(pixel + vec2<i32>(0, stride), size, water_y, center_depth);
+    let du = water_tap_vdepth(pixel - vec2<i32>(0, stride), size, water_y, center_depth);
+    let inv_2s = 0.5 / f32(stride);
+    let dd_sx = (dr - dl) * inv_2s;
+    let dd_sy = (dd - du) * inv_2s;
+    let inv_det = 1.0 / det;
+    let grad_d = vec2(w_dy.y * dd_sx - w_dx.y * dd_sy, -w_dy.x * dd_sx + w_dx.x * dd_sy) * inv_det;
+    let grad_len = length(grad_d);
+    let onshore = select(vec2(0.0, 1.0), -grad_d / max(grad_len, 1e-4), grad_len > 0.02);
+    let conf = smoothstep(0.06, 0.35, grad_len);
+    let steepness = smoothstep(0.85, 2.20, grad_len);
+    return ShoreInfo(onshore, conf, steepness);
+}
+
+// Unified 3-source foam: swash-synchronized shoreline lapping & obstacle collar, storm crest
+// whitecaps, and Valve dual-phase rapids & waterfall whitewater (Nyquist-faded).
 fn water_compute_foam(input: MaterialInput, surface_distance: f32, vertical_depth: f32,
     background_depth: f32, fresnel: f32, detail_x: f32, coastal_damp: f32,
-    wave_crest: f32, flow_slope: f32, wave_dir: vec2<f32>) -> f32 {
+    wave_crest: f32, flow_slope: f32, wave_dir: vec2<f32>, swash: f32,
+    shore_steep: f32) -> f32 {
     let world = input.position + frame.camera_position;
     let is_top = input.normal.y > 0.65;
-    let need_shore = is_top && background_depth > 0.0 && vertical_depth > 0.0 && surface_distance < 18.0 && detail_x > 0.25;
-    let storm_wind = smoothstep(0.55, 1.0, weather_wind() + 0.55 * frame.rain);
+    let need_shore = is_top && background_depth > 0.0 && vertical_depth > 0.0 && surface_distance < 22.0 && detail_x > 0.20;
+    let storm_wind = smoothstep(0.50, 1.0, weather_wind() + 0.55 * frame.rain);
     let need_whitecap = is_top && detail_x > 0.05 && surface_distance < 48.0 && storm_wind > 0.01 && wave_crest > 0.35;
 
     var foam_noise = 0.0;
     if need_shore || need_whitecap {
-        foam_noise = textureSampleLevel(wave_noise, wave_noise_sampler,
+        foam_noise = textureSampleLevel(surface_noise, surface_noise_sampler,
             world.xz * 0.12 + vec2(0.02, -0.015) * frame.time, 0.0).r;
     }
 
     var shore_foam = 0.0;
     if need_shore {
-        let foam_dist_fade = 1.0 - smoothstep(6.0, 18.0, surface_distance);
-        let lap = 0.04 * sin(frame.time * 1.7 + dot(world.xz, vec2(0.9, 0.7)));
-        let shore_band = (1.0 - smoothstep(0.03, 0.26 + lap, vertical_depth)) * smoothstep(0.0, 0.035, vertical_depth);
-        let calm_gain = 0.10 + 0.24 * weather_wind();
-        shore_foam = smoothstep(0.45, 0.85, foam_noise) * shore_band * smoothstep(0.25, 0.68, detail_x)
-            * (1.0 - fresnel * 0.70) * foam_dist_fade * calm_gain;
+        let foam_dist_fade = 1.0 - smoothstep(8.0, 22.0, surface_distance);
+        let lap = 0.14 * swash + 0.03 * sin(frame.time * 1.5 + dot(world.xz, vec2(0.85, 0.65)));
+        let shore_band = (1.0 - smoothstep(0.03, 0.28 + lap, vertical_depth)) * smoothstep(0.0, 0.035, vertical_depth);
+        let swash_surge = 0.72 + 0.68 * swash + 0.35 * shore_steep;
+        let calm_gain = (0.12 + 0.26 * weather_wind()) * swash_surge;
+        shore_foam = smoothstep(0.42, 0.84, foam_noise + 0.12 * swash) * shore_band * smoothstep(0.20, 0.65, detail_x)
+            * (1.0 - fresnel * 0.68) * foam_dist_fade * calm_gain;
     }
 
     var whitecap_foam = 0.0;
@@ -1097,8 +1387,8 @@ fn water_compute_foam(input: MaterialInput, surface_distance: f32, vertical_dept
         let phase_a = fract(frame.time * flow_rate);
         let phase_b = fract(frame.time * flow_rate + 0.5);
         let blend_b = abs(2.0 * phase_a - 1.0);
-        let n_a = textureSampleLevel(wave_noise, wave_noise_sampler, flow_uv - flow_vec * (phase_a * 1.15), 0.0).r;
-        let n_b = textureSampleLevel(wave_noise, wave_noise_sampler, flow_uv - flow_vec * (phase_b * 1.15) + vec2(0.37, 0.61), 0.0).r;
+        let n_a = textureSampleLevel(surface_noise, surface_noise_sampler, flow_uv - flow_vec * (phase_a * 1.15), 0.0).r;
+        let n_b = textureSampleLevel(surface_noise, surface_noise_sampler, flow_uv - flow_vec * (phase_b * 1.15) + vec2(0.37, 0.61), 0.0).r;
         let flow_noise = mix(n_a, n_b, blend_b);
         rapids_w = smoothstep(0.04, 0.32, flow_slope) * smoothstep(0.36, 0.78, flow_noise + 0.22 * flow_slope)
             * (1.0 - smoothstep(28.0, 56.0, surface_distance)) * (0.30 + 0.32 * flow_slope);
@@ -1129,6 +1419,8 @@ fn refracted_water(input: MaterialInput) -> vec4<f32> {
     // the Snell-refracted solar direction so only sun-facing beds receive caustics (no wall streaks).
     let f_dx = dpdx(floor_world);
     let f_dy = dpdy(floor_world);
+    let w_dx = dpdx(input.position.xz);
+    let w_dy = dpdy(input.position.xz);
     let f_cross = cross(f_dx, f_dy);
     let f_len2 = dot(f_cross, f_cross);
     let f_n_raw = select(vec3(0.0, 1.0, 0.0), f_cross * inverseSqrt(f_len2), f_len2 > 1e-10);
@@ -1149,15 +1441,17 @@ fn refracted_water(input: MaterialInput) -> vec4<f32> {
     let height_pixels = f32(size.y);
     let proj_footprint = 2.0 * view_depth / max(height_pixels * abs(frame.projection[1].y)
         * max(abs(dot(view_ray, input.normal)), 0.055), 0.001);
-    let footprint = max(proj_footprint, surface_distance * 0.018);
-    let detail = 1.0 - smoothstep(vec2(0.12, 0.55), vec2(1.35, 3.8), vec2(footprint));
-    let nyq_bands = 1.0 - smoothstep(vec3(0.30, 0.15, 0.075), vec3(1.30, 0.68, 0.32), vec3(footprint));
-    let rain_rms = 0.18 * frame.rain;
-    let band_rms = wave_strength * vec3(0.068 + rain_rms, 0.056 + rain_rms * 0.7, 0.044 + rain_rms * 0.5);
-    let lost_variance = dot(band_rms * band_rms, 1.0 - nyq_bands * nyq_bands)
-        + (wave_strength * 0.038) * (wave_strength * 0.038) * (1.0 - detail.y * detail.y);
-    let surface = water_wave_normal(input, view_ray, surface_distance, detail, footprint, coastal_damp);
+    let footprint = max(proj_footprint, surface_distance * 0.0045);
+    let detail = 1.0 - smoothstep(vec2(0.18, 0.65), vec2(2.15, 4.4), vec2(footprint));
+    var shore = ShoreInfo(vec2(0.0, 1.0), 0.0, 0.0);
+    if sun_side && background_depth > 0.0 && vertical_depth < 4.5 && surface_distance < 48.0 {
+        shore = water_shoreline_probe(pixel, size, input.position.y, vertical_depth, w_dx, w_dy, footprint);
+    }
+    let surface = water_wave_normal(input, view_ray, surface_distance, detail, footprint,
+        coastal_damp, vertical_depth, shore);
     let normal = surface.normal;
+    let lost_var_uv = surface.lost_var_uv;
+    let lost_variance = 0.5 * (lost_var_uv.x + lost_var_uv.y);
     let eta = select(1.0 / WATER_IOR, WATER_IOR, submerged);
     let incidence = clamp(dot(-view_ray, normal), 0.0, 1.0);
     let optical_fresnel = water_fresnel(incidence, eta);
@@ -1173,7 +1467,7 @@ fn refracted_water(input: MaterialInput) -> vec4<f32> {
     let sky_normal = select(input.normal, vec3(0.0, 1.0, 0.0), submerged);
     let sky_light = terrain_skylight(sky_normal, input.light.y, input.ao, 0.0, false);
     let block_light = surface_blocklight(input.position, input.light, input.ao, 1.0);
-    let ambient = (sky_light + block_light + vec3(1.5 * frame.night_vision)) / PHOTON_PI;
+    let ambient = (sky_light + block_light + vec3(1.5 * frame.night_vision)) / PI;
     let sunlight = direct_atmosphere_light() * cloud_shadow(input.position);
     let biome_tint = clamp(input.tint.rgb, vec3(0.02), vec3(1.0));
     let jerlov = water_jerlov_optics(biome_tint);
@@ -1195,18 +1489,21 @@ fn refracted_water(input: MaterialInput) -> vec4<f32> {
     }
     let cos_vl = clamp(dot(view_ray, frame.light_direction), -1.0, 1.0);
     let hg_d = max(1.0 + 0.5184 - 1.44 * cos_vl, 0.05);
-    let water_phase = mix(0.28, 0.4816 / (4.0 * PHOTON_PI * hg_d * sqrt(hg_d)), 0.55);
-    let back_align = max(cos_vl, 0.0);
-    let back_lobe = back_align * back_align;
+    let water_phase = mix(0.28, 0.4816 / (4.0 * PI * hg_d * sqrt(hg_d)), 0.55);
+    // Barre-Brisebois (GDC 2011) distorted backlit translucency lobe on choppy FFT wave crests.
+    let h_sss = normalize(frame.light_direction + normal * 0.42);
+    let sss_back = pow(clamp(dot(view_ray, h_sss), 0.0, 1.0), 3.0);
     let flat_graze = 1.0 - clamp(dot(-view_ray, input.normal), 0.0, 1.0);
     let slope_face = clamp(dot(normal - input.normal, -view_ray) * 3.5, 0.0, 1.0);
-    let crest_sss = (0.35 * slope_face + 0.65 * surface.crest) * surface.height
-        * (0.28 + 0.72 * back_lobe) * (0.45 + 0.55 * flat_graze * flat_graze) * coastal_damp;
-    let sss_tint = mix(vec3(0.10, 0.52, 0.46), vec3(0.24, 0.34, 0.14), clamp(jerlov.cdom * 0.85, 0.0, 1.0));
-    let downwelling = exp(-extinction * (0.42 * min(max(vertical_depth, 0.0), 16.0)));
+    let crest_sss = (0.32 * slope_face + 0.68 * surface.crest) * surface.height
+        * (0.24 + 0.76 * sss_back) * (0.45 + 0.55 * flat_graze * flat_graze) * coastal_damp;
+    let sss_tint = mix(vec3(0.08, 0.56, 0.50), vec3(0.24, 0.36, 0.14), clamp(jerlov.cdom * 0.85, 0.0, 1.0));
+    let downwelling = exp(-extinction * (0.38 * min(max(vertical_depth, 0.0), 16.0)));
     let body_sun_scatter = sunlight * downwelling * (lit_water * (0.22 * water_phase));
-    let crest_sun_scatter = sunlight * downwelling * (lit_water * (0.22 * crest_sss)) * sss_tint;
-    let scatter = jerlov.scatter_albedo * (ambient + body_sun_scatter) + crest_sun_scatter;
+    // Physical Monzon (EG 2024) 2nd-order RTE multi-scattering return weighted by optical thickness (1 - T).
+    let ms_sun = jerlov.ms_albedo * sunlight * downwelling * (vec3(1.0) - transmission) * (lit_water * 0.075);
+    let crest_sun_scatter = sunlight * downwelling * (lit_water * (0.26 * crest_sss)) * sss_tint;
+    let scatter = jerlov.scatter_albedo * (ambient + body_sun_scatter) + ms_sun + crest_sun_scatter;
     let wet_edge = select(1.0, mix(0.78, 1.0, smoothstep(0.0, 0.36, vertical_depth)), input.normal.y > 0.65 && background_depth > 0.0);
     behind *= wet_edge;
     if water_caustics && lit_water > 0.0 && background_depth > 0.0 && floor_caustic_mask > 0.01 {
@@ -1227,10 +1524,12 @@ fn refracted_water(input: MaterialInput) -> vec4<f32> {
     // Compute foam, glint, and refracted bed BEFORE reflection raymarching so water_surface_reflection()
     // sees minimal live variables in [material].
     let foam_amount = water_compute_foam(input, surface_distance, vertical_depth, background_depth,
-        fresnel, detail.x, coastal_damp, surface.crest, surface.flow_slope, surface.wave_dir);
+        fresnel, detail.x, coastal_damp, surface.crest, surface.flow_slope, surface.wave_dir,
+        surface.swash, shore.steepness);
     let contact_blend = select(1.0, smoothstep(0.0, 0.22, vertical_depth), input.normal.y > 0.65 && background_depth > 0.0);
-    let glint = water_compute_glint(normal, view_ray, sunlight, surface_distance, lost_variance,
-        optical_fresnel, lit_water, surface.wave_dir) * (1.0 - foam_amount * 0.75);
+    let glint = water_compute_glint(normal, view_ray, sunlight, surface_distance, lost_var_uv,
+        optical_fresnel, lit_water, surface.wave_dir, input.position.xz + frame.camera_position.xz,
+        footprint) * (1.0 - foam_amount * 0.75);
     var refracted = behind * transmission + scatter * (1.0 - transmission);
     if water_texture_mode != 0u {
         let texture_luma = dot(input.albedo.rgb, frame.luminance);
@@ -1248,6 +1547,9 @@ fn refracted_water(input: MaterialInput) -> vec4<f32> {
     if water_reflections && sun_side && input.normal.y > 0.65 {
         reflection_color = water_surface_reflection(input, reflected_ray, view_ray, size,
             surface_distance, lost_variance, sky_access, fresnel, scatter);
+        // Subtle wave self-shadowing / trough occlusion gives crests sculptural 3D depth over troughs.
+        let trough_ao = mix(0.84, 1.04, smoothstep(0.08, 0.72, surface.height));
+        reflection_color *= mix(1.0, trough_ao, coastal_damp * (1.0 - smoothstep(18.0, 56.0, surface_distance)));
     }
     var color = mix(refracted, reflection_color, fresnel) + glint;
     if foam_amount > 0.0 {

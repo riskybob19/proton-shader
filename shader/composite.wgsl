@@ -20,7 +20,7 @@ fn underwater_marine_snow_glow(ray: vec3<f32>, max_dist: f32, shaft_tint: vec3<f
     }
     let access = smoothstep(0.02, 0.85, frame.eye_light_smooth.y);
     let sun_lit = direct_atmosphere_light() * (cloud_shadow(vec3(0.0)) * access);
-    let amb_lit = photon_ambient_irradiance() * (0.28 * access)
+    let amb_lit = sky_ambient_irradiance() * (0.28 * access)
         + vec3(0.14, 0.22, 0.26) * (frame.eye_light_smooth.x * frame.eye_light_smooth.x);
     let base_illum = sun_lit * 0.55 + amb_lit + shaft_tint * 1.35;
     if dot(base_illum, frame.luminance) < 1e-4 {
@@ -161,80 +161,97 @@ fn post(input: PostInput) -> vec4<f32> {
     // upsampling onto Overworld open-sky pixels (razor-sharp 1080p terrain/foliage silhouettes),
     // preserving rain/snow/particles blended over sky.wgsl.
     if sky && frame.dimension == 0 && frame.eye_in < 2u && volumetric_clouds && cloud_cover > 0.0 {
-        let sc = sample_screen_cloud_bilateral(input.uv);
-        if sc.a >= 0.0 {
-            let ndc = vec2(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);
-            let ray = sky_world_ray(ndc);
-            let above_clouds = frame.camera_position.y >= CLOUD_BASE - 8.0;
-            if above_clouds || ray.y >= -0.05 {
-                let base_atmo = atmosphere(ray);
-                let aurora = aurora_volume(ray);
-                let atmo_all = base_atmo + aurora;
-                var celestial = vec3(0.0);
-                if sc.a > 0.001 && ray.y > -0.05 {
-                    celestial = sky_celestial(ray);
-                }
-                var sky_rainbow = vec3(0.0);
-                let map_max = vec2<i32>(i32(ENV_WIDTH) - 1, i32(ENV_HEIGHT) - 1);
-                if rainbows && frame.wetness > 0.0 && ray.y >= -0.072 {
-                    let cell = clamp(vec2<i32>(cloud_map_texel(ray)), vec2(0), map_max);
-                    let cloud_distance = textureLoad(cloud_aux, cell, 0).r;
-                    let visible_distance = mix(cloud_distance, 2600.0, smoothstep(0.90, 1.0, sc.a));
-                    sky_rainbow = rainbow_color(ray, visible_distance);
-                }
-                let bg_sky = atmo_all + celestial;
-                var native_sky = bg_sky * sc.a + sc.rgb + sky_rainbow;
+        let ndc = vec2(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);
+        let ray = sky_world_ray(ndc);
+        let above_clouds = frame.camera_position.y >= CLOUD_BASE - 8.0;
+        var sc = sample_screen_cloud_bilateral(input.uv);
+        let has_clouds = sc.a >= 0.0 && (above_clouds || ray.y >= -0.075);
+        if !has_clouds {
+            sc = vec4(0.0, 0.0, 0.0, 1.0);
+        }
+        // Shade BOTH open sky AND unloaded below-horizon void (ray.y < 0) with full atmospheric
+        // haze over a virtual Y=63 fog-filled horizon plane — eliminating the sharp dark band
+        // between the render-distance chunk border and the horizon!
+        if has_clouds || ray.y < -0.04 {
+            let atmo_sample = atmosphere_sample(ray);
+            let base_atmo = atmo_sample.rgb;
+            var aurora = vec3(0.0);
+            if sc.a > 0.001 && ray.y > 0.015 {
+                let a_px = floor(input.uv * vec2<f32>(frame.resolution));
+                let a_ign = fract(52.9829189 * fract(dot(a_px, vec2(0.06711056, 0.00583715))));
+                let a_jitter = fract(a_ign + f32(frame.frame_index & 63u) * 0.61803399);
+                aurora = aurora_volume_jittered(ray, a_jitter);
+            }
+            let atmo_all = base_atmo + aurora;
+            var celestial = vec3(0.0);
+            if sc.a > 0.001 && ray.y > -0.05 {
+                celestial = sky_celestial_atmo(ray, atmo_sample);
+            }
+            var sky_rainbow = vec3(0.0);
+            let map_max = vec2<i32>(i32(ENV_WIDTH) - 1, i32(ENV_HEIGHT) - 1);
+            if rainbows && frame.wetness > 0.0 && ray.y >= -0.072 {
+                let cell = clamp(vec2<i32>(cloud_map_texel(ray)), vec2(0), map_max);
+                let cloud_distance = textureLoad(cloud_aux, cell, 0).r;
+                let visible_distance = mix(cloud_distance, 2600.0, smoothstep(0.90, 1.0, sc.a));
+                sky_rainbow = rainbow_color(ray, visible_distance);
+            }
+            let bg_sky = atmo_all + celestial;
+            var native_sky = bg_sky * sc.a + sc.rgb + sky_rainbow;
 
-                let sky_access = air_fog_sky_access();
-                // At/above cloud altitude, ground-level horizon air fog sits physically BEHIND
-                // foreground clouds (never painting a horizon stripe through opaque clouds).
-                let cloud_above_fog = smoothstep(CLOUD_BASE - 36.0, CLOUD_BASE - 8.0, frame.camera_position.y);
-                var haze = AirFog(vec3(0.0), vec3(1.0));
-                if fog_strength > 0.0 && sky_access > 0.0 {
-                    haze = raymarch_air_fog(ray, max(frame.render_distance, 32.0), 0.5, sky_access, true);
-                    let bg_hazed = bg_sky * haze.transmittance + haze.scattering;
-                    let cloud_front = bg_hazed * sc.a + sc.rgb + sky_rainbow;
-                    let fog_front = native_sky * haze.transmittance + haze.scattering;
-                    native_sky = mix(fog_front, cloud_front, cloud_above_fog);
-                }
-                var final_sky = native_sky;
-                // Extract rain/snow streaks blended over sky.wgsl during active precipitation.
-                if frame.rain > 0.001 {
-                    var pano_sky: vec3<f32>;
-                    if !native_water_mirror {
-                        // Matches sky.wgsl's fast 1-fetch path bit-for-bit.
-                        pano_sky = max(sample_environment(ray).rgb, vec3(0.0));
-                    } else {
-                        var pano_cloud = vec3(0.0);
-                        var pano_a = 1.0;
-                        var pano_extra = vec3(0.0);
-                        let p_fade = select(0.0, 1.0 - smoothstep(-0.072, -0.032, ray.y), above_clouds);
-                        if ray.y >= -0.05 && !(above_clouds && ray.y <= -0.072) {
-                            let pano_raw = max(sample_environment(ray), vec4(0.0));
-                            pano_cloud = max(pano_raw.rgb - base_atmo * pano_raw.a, vec3(0.0)) * (1.0 - p_fade);
-                            pano_a = mix(pano_raw.a, 1.0, p_fade);
-                            if rainbows && frame.wetness > 0.0 && p_fade < 0.999 {
-                                let cell = clamp(vec2<i32>(cloud_map_texel(ray)), vec2(0), map_max);
-                                let cloud_distance = textureLoad(cloud_aux, cell, 0).r;
-                                let visible_distance = mix(cloud_distance, 2600.0, smoothstep(0.90, 1.0, pano_a));
-                                pano_extra += rainbow_color(ray, visible_distance) * (1.0 - p_fade);
-                            }
-                        }
-                        let pano_cel = select(vec3(0.0), sky_celestial(ray), pano_a > 0.001 && ray.y > -0.05);
-                        let pano_bg = base_atmo + pano_cel;
-                        pano_sky = pano_bg * pano_a + pano_cloud + pano_extra;
-                        if fog_strength > 0.0 && sky_access > 0.0 {
-                            let p_bg_hazed = pano_bg * haze.transmittance + haze.scattering;
-                            let p_cloud_front = p_bg_hazed * pano_a + pano_cloud + pano_extra;
-                            let p_fog_front = pano_sky * haze.transmittance + haze.scattering;
-                            pano_sky = mix(p_fog_front, p_cloud_front, cloud_above_fog);
+            let sky_access = air_fog_sky_access();
+            // At/above cloud altitude, ground-level horizon air fog sits physically BEHIND
+            // foreground clouds (never painting a horizon stripe through opaque clouds).
+            let cloud_above_fog = smoothstep(CLOUD_BASE - 36.0, CLOUD_BASE - 8.0, frame.camera_position.y);
+            var haze = AirFog(vec3(0.0), vec3(1.0));
+            if fog_strength > 0.0 && sky_access > 0.0 {
+                haze = raymarch_air_fog(ray, air_fog_sky_distance(ray), 0.5, sky_access, true);
+                let bg_hazed = bg_sky * haze.transmittance + haze.scattering;
+                let cloud_front = bg_hazed * sc.a + sc.rgb + sky_rainbow;
+                let fog_front = native_sky * haze.transmittance + haze.scattering;
+                native_sky = mix(fog_front, cloud_front, cloud_above_fog);
+            }
+            if ray.y < 0.0 {
+                let cave = (1.0 - smoothstep(49.0, 63.0, frame.camera_position.y))
+                    * (1.0 - smoothstep(0.03, 0.30, frame.eye_light_smooth.y));
+                native_sky *= 1.0 - cave * smoothstep(0.0, -0.08, ray.y);
+            }
+            var final_sky = native_sky;
+            // Extract rain/snow streaks blended over sky.wgsl during active precipitation.
+            if frame.rain > 0.001 {
+                var pano_sky: vec3<f32>;
+                if !native_water_mirror {
+                    // Matches sky.wgsl's fast 1-fetch path bit-for-bit.
+                    pano_sky = select(base_atmo, max(sample_environment(ray).rgb, vec3(0.0)), above_clouds || ray.y >= -0.08);
+                } else {
+                    var pano_cloud = vec3(0.0);
+                    var pano_a = 1.0;
+                    var pano_extra = vec3(0.0);
+                    let p_fade = select(0.0, 1.0 - smoothstep(-0.072, -0.032, ray.y), above_clouds);
+                    if ray.y >= -0.05 && !(above_clouds && ray.y <= -0.072) {
+                        let pano_raw = max(sample_environment(ray), vec4(0.0));
+                        pano_cloud = max(pano_raw.rgb - base_atmo * pano_raw.a, vec3(0.0)) * (1.0 - p_fade);
+                        pano_a = mix(pano_raw.a, 1.0, p_fade);
+                        if rainbows && frame.wetness > 0.0 && p_fade < 0.999 {
+                            let cell = clamp(vec2<i32>(cloud_map_texel(ray)), vec2(0), map_max);
+                            let cloud_distance = textureLoad(cloud_aux, cell, 0).r;
+                            let visible_distance = mix(cloud_distance, 2600.0, smoothstep(0.90, 1.0, pano_a));
+                            pano_extra += rainbow_color(ray, visible_distance) * (1.0 - p_fade);
                         }
                     }
-                    let rain_delta = max(input.color.rgb - pano_sky, vec3(0.0));
-                    final_sky = native_sky + rain_delta;
+                    let pano_cel = select(vec3(0.0), sky_celestial_atmo(ray, atmo_sample), pano_a > 0.001 && ray.y > -0.05);
+                    let pano_bg = base_atmo + pano_cel;
+                    pano_sky = pano_bg * pano_a + pano_cloud + pano_extra;
+                    if fog_strength > 0.0 && sky_access > 0.0 {
+                        let p_bg_hazed = pano_bg * haze.transmittance + haze.scattering;
+                        let p_cloud_front = p_bg_hazed * pano_a + pano_cloud + pano_extra;
+                        let p_fog_front = pano_sky * haze.transmittance + haze.scattering;
+                        pano_sky = mix(p_fog_front, p_cloud_front, cloud_above_fog);
+                    }
                 }
-                base_input = vec4(final_sky, 1.0);
+                let rain_delta = max(input.color.rgb - pano_sky, vec3(0.0));
+                final_sky = native_sky + rain_delta;
             }
+            base_input = vec4(final_sky, 1.0);
         }
     }
     if sky && !use_underwater_fog() {
@@ -330,37 +347,31 @@ fn post(input: PostInput) -> vec4<f32> {
         color += underwater_marine_snow_glow(ray, distance, shaft_hint);
     } else if !sky && frame.dimension == 0 && frame.eye_in == 0u
         && frame.blindness <= 0.0 && frame.darkness <= 0.0 {
-        // Upstream Photon border fog (simple_fog.glsl + d4_deferred_shading.fsh):
-        // Uses cubic_length squircle matching Minecraft's chunk loading grid with exp2(-8 * r^8)
-        // falloff, tall-mountain preservation above the horizon, and horizon-clamped sky color.
+        // Smooth radial-Chebyshev render-distance horizon veil: blends unloaded chunk
+        // borders seamlessly into the live atmospheric horizon while preserving tall peaks.
         let sky_access = air_fog_sky_access();
         let end = min(max(frame.fog_render.y, 16.0), max(frame.render_distance, 32.0));
         let ax = abs(world.x);
         let az = abs(world.z);
         let v_band = max(32.0, end * 0.25);
-        // Gate early-out on BOTH horizontal squircle AND vertical depth (world.y + end < v_band)
-        // so flying high over low ocean/valleys never triggers a sharp 90-degree square corner at 0.45*end!
-        if sky_access > 0.001 && (max(ax, az) >= end * 0.45 || -world.y >= end - v_band) {
-            let cubic_xz = pow(ax * ax * ax + az * az * az, 1.0 / 3.0);
-            let r_ratio = cubic_xz / end;
-            let r2 = r_ratio * r_ratio;
-            let r4 = r2 * r2;
-            var border_vis = exp2(-8.0 * r4 * r4);
-            border_vis = mix(border_vis, 1.0, 0.75 * photon_dampen(clamp(ray.y * 5.0, 0.0, 1.0)));
-            let v_fade = smoothstep(0.0, v_band, world.y + end);
-            border_vis *= v_fade;
-            let border = 1.0 - clamp(border_vis, 0.0, 1.0);
+        if sky_access > 0.001 && (max(ax, az) >= end * 0.50 || -world.y >= end - v_band) {
+            let r_cheb = max(ax, az);
+            let r_eucl = sqrt(ax * ax + az * az);
+            let r_norm = clamp(mix(r_eucl, r_cheb, 0.55) / end, 0.0, 1.0);
+            let edge_band = smoothstep(0.68, 0.99, r_norm);
+            let peak_keep = 1.0 - 0.72 * smoothstep(0.0, 0.22, ray.y);
+            let v_fade = 1.0 - smoothstep(0.0, v_band, world.y + end);
+            let border = clamp(max(edge_band * edge_band * peak_keep, v_fade), 0.0, 1.0);
             if border > 0.002 {
                 let atmo_only = atmosphere(ray);
-                let horizon_dir = normalize(vec3(ray.x, min(ray.y, -0.1), ray.z));
+                let horizon_dir = normalize(vec3(ray.x, min(ray.y, -0.08), ray.z));
                 let horizon_atmo = atmosphere(horizon_dir);
                 let sun_twilight = textureLoad(sky_lighting, FOG_PARAMS_C_CELL, 0).r;
-                var horizon_factor = clamp(sun_twilight + select(0.0, 1.0, frame.rain > 0.01), 0.0, 1.0);
-                horizon_factor = max(horizon_factor, photon_dampen(clamp((0.15 - ray.y) * 10.0, 0.0, 1.0)));
-                let hf2 = horizon_factor * horizon_factor;
-                var border_fog_color = mix(atmo_only, horizon_atmo, hf2);
+                let low_mix = smoothstep(0.16, 0.02, ray.y);
+                let h_weight = clamp(max(max(sun_twilight, frame.rain), low_mix), 0.0, 1.0);
+                var border_fog_color = mix(atmo_only, horizon_atmo, h_weight * h_weight);
                 if fog_strength > 0.0 {
-                    let sky_dist = max(frame.render_distance, 32.0);
+                    let sky_dist = air_fog_sky_distance(ray);
                     let rim_haze = raymarch_air_fog(ray, sky_dist, 0.5, sky_access, true);
                     border_fog_color = border_fog_color * rim_haze.transmittance + rim_haze.scattering;
                 }

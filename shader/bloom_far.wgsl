@@ -1,6 +1,6 @@
 override bloom_strength: f32 = 0.14;
 
-// 1/16-resolution wide Dual-Kawase atmospheric bloom halo (upstream Photon multi-level pyramid).
+// 1/16-resolution wide Dual-Kawase atmospheric bloom halo.
 fn post(input: PostInput) -> vec4<f32> {
     if bloom_strength <= 0.0 {
         return vec4(0.0);

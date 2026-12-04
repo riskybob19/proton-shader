@@ -10,7 +10,7 @@ fn fog_shadow(_position: vec3<f32>, _jitter: f32) -> vec3<f32> {
 // cubic-vs-bilinear square halos on cloud edges during rain.
 fn sky_environment(direction: vec3<f32>) -> vec4<f32> {
     let uv = cloud_map_texel(direction) / vec2<f32>(textureDimensions(cloud_environment_map));
-    return max(textureSampleLevel(cloud_environment_map, scattering_atlas_sampler, uv, 0.0), vec4(0.0));
+    return max(textureSampleLevel(cloud_environment_map, cloud_noise_atlas_sampler, uv, 0.0), vec4(0.0));
 }
 
 fn sky(input: SkyInput) -> vec4<f32> {
@@ -20,7 +20,7 @@ fn sky(input: SkyInput) -> vec4<f32> {
         let horizon = 1.0 - smoothstep(0.0, 0.72, abs(ray.y));
         let fog_tint = pow(max(frame.fog_color, vec3(0.0)), vec3(2.2));
         let wisp_uv = ray.xz / (abs(ray.y) + 0.35) * 0.14 + frame.time * vec2(0.004, -0.003);
-        let wisp = textureSampleLevel(wave_noise, wave_noise_sampler, wisp_uv, 0.0).g;
+        let wisp = textureSampleLevel(surface_noise, surface_noise_sampler, wisp_uv, 0.0).g;
         let under_glow = smoothstep(0.18, -0.35, ray.y) * vec3(0.14, 0.036, 0.008);
         let ember = mix(fog_tint * 0.42, fog_tint * 1.12 + vec3(0.075, 0.022, 0.007) * (0.75 + 0.5 * wisp), horizon) + under_glow;
         return vec4(ember, 1.0);
@@ -53,20 +53,21 @@ fn sky(input: SkyInput) -> vec4<f32> {
 
     let below_fade = select(0.0, 1.0 - smoothstep(-0.072, -0.032, ray.y), above_clouds);
 
-    let base_atmo = atmosphere(ray);
+    let atmo_sample = atmosphere_sample(ray);
+    let base_atmo = atmo_sample.rgb;
     var bg_sky = base_atmo;
     var cloud_rgb = vec3(0.0);
     var cloud_a = 1.0;
     var extra_glow = vec3(0.0);
     if ray.y < -0.05 || (above_clouds && ray.y <= -0.072) {
-        bg_sky += select(vec3(0.0), sky_celestial(ray), ray.y > -0.05);
+        bg_sky += select(vec3(0.0), sky_celestial_atmo(ray, atmo_sample), ray.y > -0.05);
     } else {
         let raw_env = sky_environment(ray);
         let cloud_only = max(raw_env.rgb - base_atmo * raw_env.a, vec3(0.0));
         cloud_rgb = cloud_only * (1.0 - below_fade);
         cloud_a = mix(raw_env.a, 1.0, below_fade);
         if cloud_a > 0.001 && ray.y > -0.05 {
-            bg_sky += sky_celestial(ray);
+            bg_sky += sky_celestial_atmo(ray, atmo_sample);
         }
         if rainbows && frame.wetness > 0.0 && below_fade < 0.999 {
             let cell = clamp(vec2<i32>(cloud_map_texel(ray)), vec2(0), vec2(i32(ENV_WIDTH) - 1, i32(ENV_HEIGHT) - 1));
@@ -80,9 +81,9 @@ fn sky(input: SkyInput) -> vec4<f32> {
     if fog_strength <= 0.0 || sky_access <= 0.0 {
         return vec4(sky_color, 1.0);
     }
-    // Evaluate analytic open-sky haze out to render_distance (matching upstream Photon's `far`),
+    // Evaluate analytic open-sky haze out to the virtual horizon plane distance,
     // keeping ground-level haze behind foreground clouds when flying at/above cloud altitude.
-    let haze = raymarch_air_fog(ray, max(frame.render_distance, 32.0), 0.5, sky_access, true);
+    let haze = raymarch_air_fog(ray, air_fog_sky_distance(ray), 0.5, sky_access, true);
     let cloud_above_fog = smoothstep(CLOUD_BASE - 36.0, CLOUD_BASE - 8.0, frame.camera_position.y);
     let bg_hazed = bg_sky * haze.transmittance + haze.scattering;
     let cloud_front = bg_hazed * cloud_a + cloud_rgb + extra_glow;

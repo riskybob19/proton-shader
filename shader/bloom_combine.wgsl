@@ -81,8 +81,8 @@ fn atmospheric_heat_distortion(uv: vec2<f32>, depth: f32, center_sample: vec4<f3
     let az = atan2(ray.x, ray.z) * (1.0 / TAU);
     let uv1 = vec2(az * 14.0 + frame.time * 0.045, ray.y * 18.0 - frame.time * 0.22);
     let uv2 = vec2(az * 34.0 - frame.time * 0.075, ray.y * 46.0 - frame.time * 0.58);
-    let n1 = textureSampleLevel(wave_noise, wave_noise_sampler, uv1, 0.0).rg * 2.0 - 1.0;
-    let n2 = textureSampleLevel(wave_noise, wave_noise_sampler, uv2, 0.0).rg * 2.0 - 1.0;
+    let n1 = textureSampleLevel(surface_noise, surface_noise_sampler, uv1, 0.0).rg * 2.0 - 1.0;
+    let n2 = textureSampleLevel(surface_noise, surface_noise_sampler, uv2, 0.0).rg * 2.0 - 1.0;
     let tilt = (n1 * 0.68 + n2 * 0.32) * vec2(0.55, 1.0);
 
     // Subtle upward-bent inferior mirage along grazing hot desert horizons.
@@ -649,19 +649,18 @@ fn post(input: PostInput) -> vec4<f32> {
     let wide_glow = textureSampleLevel(bloom_wide, linear_sampler, sample_uv, 0.0).rgb;
     let far_glow = textureSampleLevel(bloom_far, linear_sampler, sample_uv, 0.0).rgb;
     let halo_glow = 0.45 * wide_glow + 0.55 * far_glow;
-    // Upstream Photon Bloomy Fog above water + Jaffe-McGlamery small-angle forward-scatter
-    // optical PSF underwater, driven directly by full-res taa_history.a linear distance
-    // (zero silhouette bleed and zero fog_transmittance render target dependency!).
+    // Small-angle forward-scatter atmospheric veil above water + Jaffe-McGlamery
+    // underwater optical PSF, driven directly by full-res taa_history.a linear distance.
     if frame.dimension == 0 {
         if frame.eye_in == 0u && input.depth > 0.0 && fog_strength > 0.0 {
             let lin_dist = select(length(view_position(input.uv, input.depth)), center_sample.a, center_sample.a > 0.0);
             let sky_open = smoothstep(0.05, 0.55, frame.eye_light_smooth.y);
             let day_mask = smoothstep(-0.04, 0.18, frame.sun_direction.y);
-            let air_ext = mix(0.0022 + 0.0020 * frame.wetness, 0.014, frame.rain) * fog_strength * sky_open;
-            let fog_opacity = clamp(1.0 - exp(-lin_dist * air_ext), 0.0, 1.0);
+            let air_ext = mix(0.0020 + 0.0018 * frame.wetness, 0.013, frame.rain) * fog_strength * sky_open;
+            let scatter_frac = clamp(1.0 - exp(-lin_dist * air_ext), 0.0, 1.0);
             let luma_guard = smoothstep(0.015, 0.14, dot(resolved, frame.luminance));
-            let bloomy_w = fog_opacity * fog_opacity * fog_opacity * 0.11 * day_mask * luma_guard;
-            resolved = mix(resolved, halo_glow, bloomy_w);
+            let veil_w = (scatter_frac * scatter_frac) * 0.085 * day_mask * luma_guard;
+            resolved = mix(resolved, halo_glow, veil_w);
         } else if submerged {
             let uw_dist = select(
                 select(max(frame.render_distance, 32.0), length(view_position(sample_uv, input.depth)), input.depth > 0.0),

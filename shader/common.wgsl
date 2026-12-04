@@ -2,10 +2,10 @@ const SKY_AZIMUTH_TEXELS: u32 = 128u;
 const SKY_ELEVATION_TEXELS: u32 = 64u;
 const SKY_LIGHT_ROW: i32 = i32(SKY_ELEVATION_TEXELS);
 const TAU: f32 = 6.283185307;
-const PHOTON_PI: f32 = TAU * 0.5;
-const PHOTON_ISOTROPIC: f32 = 0.5 / TAU;
+const PI: f32 = TAU * 0.5;
+const INV_FOUR_PI: f32 = 0.5 / TAU;
 
-// Photon uses Rec.2020 for its lighting and grade. Horizon's frame is Rec.709.
+// Linear Rec.709 <-> Rec.2020 color space conversion matrices (ITU-R BT.2020).
 const REC709_TO_REC2020 = mat3x3<f32>(
     vec3(0.627404, 0.069097, 0.016391),
     vec3(0.329283, 0.919540, 0.088013),
@@ -17,9 +17,9 @@ const REC2020_TO_REC709 = mat3x3<f32>(
     vec3(-0.072850, -0.008349, 1.118730),
 );
 
-fn photon_dampen(x: f32) -> f32 {
-    let unit = clamp(x, 0.0, 1.0);
-    return unit * (2.0 - unit);
+fn ease_out(x: f32) -> f32 {
+    let u = clamp(x, 0.0, 1.0);
+    return u / (0.55 + 0.45 * u);
 }
 
 // Smooth Reinhard-HDR and normalized-distance packing for rgba8unorm history resources
@@ -65,11 +65,11 @@ fn sky_world_ray(ndc: vec2<f32>) -> vec3<f32> {
     return normalize((frame.view_inverse * vec4(view_dir, 0.0)).xyz);
 }
 
-fn photon_phase(cosine: f32, anisotropy: f32) -> f32 {
+fn hg_phase(cosine: f32, anisotropy: f32) -> f32 {
     let g2 = anisotropy * anisotropy;
     let denominator = max(1.0 + g2 - 2.0 * anisotropy * cosine, 1e-5);
     let inv_s = inverseSqrt(denominator);
-    return PHOTON_ISOTROPIC * (1.0 - g2) * (inv_s * inv_s * inv_s);
+    return INV_FOUR_PI * (1.0 - g2) * (inv_s * inv_s * inv_s);
 }
 
 // Jendersie & d'Eon (SIGGRAPH 2023) analytical Draine phase function (shared across
@@ -78,7 +78,7 @@ fn draine_phase(cosine: f32, g: f32, alpha: f32) -> f32 {
     let g2 = g * g;
     let d = max(1.0 + g2 - 2.0 * g * cosine, 1e-4);
     let inv_s = inverseSqrt(d);
-    let hg = PHOTON_ISOTROPIC * (1.0 - g2) * (inv_s * inv_s * inv_s);
+    let hg = INV_FOUR_PI * (1.0 - g2) * (inv_s * inv_s * inv_s);
     return hg * ((1.0 + alpha * cosine * cosine) / (1.0 + alpha * (1.0 + 2.0 * g2) * (1.0 / 3.0)));
 }
 
@@ -99,8 +99,8 @@ fn cloud_hash(cell: vec2<i32>) -> f32 {
 }
 
 // Nubis3 primary convective cloud layer altitude bounds (shared across cloud, fog, and material stages).
-const CLOUD_BASE: f32 = 183.0;
-const CLOUD_TOP: f32 = 423.0;
+const CLOUD_BASE: f32 = 168.0;
+const CLOUD_TOP: f32 = 648.0;
 
 // Auto-cap full-resolution screen-space clouds to 0.5x on high-DPI (>2.6M px: 1440p/Retina/4K)
 // buffers, where 0.5x is already >= 1280x720..1920x1080 and cuts cloud resolve bandwidth by ~4x.
@@ -135,24 +135,22 @@ fn sample_stbn(pixel: vec2<i32>, t_index: u32) -> vec4<f32> {
     return textureLoad(stbn_noise, tile + local, 0);
 }
 
-struct PhotonDaylight {
-    sunrise: f32,
-    noon: f32,
-    sunset: f32,
-    midnight: f32,
+struct SolarPhase {
+    dawn: f32,
+    day: f32,
+    dusk: f32,
+    night: f32,
 }
 
-fn photon_daylight() -> PhotonDaylight {
-    let elevation = frame.sun_direction.y;
-    let fade = select(1.7, 0.37 + 1.2 * max(0.0, -elevation), elevation < 0.18);
-    let twilight = clamp(1.0 - fade * abs(elevation - 0.18), 0.0, 1.0);
-    let transition = twilight * twilight;
+fn solar_phase() -> SolarPhase {
+    let e = frame.sun_direction.y;
+    let twilight = smoothstep(-0.22, -0.02, e) * (1.0 - smoothstep(0.06, 0.34, e));
     let rising = frame.day_time < 0.25 || frame.day_time > 0.75;
-    return PhotonDaylight(
-        select(0.0, transition, rising),
-        select(0.0, 1.0 - transition, elevation >= 0.0),
-        select(transition, 0.0, rising),
-        select(1.0 - transition, 0.0, elevation >= 0.0),
+    return SolarPhase(
+        select(0.0, twilight, rising),
+        smoothstep(0.02, 0.32, e),
+        select(twilight, 0.0, rising),
+        1.0 - smoothstep(-0.22, 0.02, e),
     );
 }
 
@@ -187,12 +185,20 @@ fn weather_humidity() -> f32 {
         + 0.38 * frame.wetness, 0.0, 1.0);
 }
 
+// Gate raw thunder on active rain (vanilla Minecraft's rainLevel and thunderLevel tick
+// independently, so "phantom thunderstorms" can have thunder > 0 while rain == 0; vanilla
+// itself suppresses them until rainLevel > 0.2 via Level.getThunderLevel()).
+fn effective_thunder() -> f32 {
+    return frame.thunder * smoothstep(0.05, 0.25, frame.rain);
+}
+
 fn weather_wind() -> f32 {
-    return clamp(0.42 + 0.24 * sin(3.0 * weather_cycle() + 1.7) + 0.42 * frame.thunder, 0.0, 1.0);
+    return clamp(0.42 + 0.24 * sin(3.0 * weather_cycle() + 1.7) + 0.42 * effective_thunder(), 0.0, 1.0);
 }
 
 fn storm_flash() -> f32 {
-    if frame.thunder <= 0.4 {
+    let thunder = effective_thunder();
+    if thunder <= 0.4 {
         return 0.0;
     }
     let age = frame.time * 0.14;
@@ -200,7 +206,7 @@ fn storm_flash() -> f32 {
     let phase = fract(age) - (0.1 + 0.73 * seed);
     let pulse = smoothstep(-0.012, 0.0, phase) * (1.0 - smoothstep(0.0, 0.022, phase));
     let after = smoothstep(0.030, 0.039, phase) * (1.0 - smoothstep(0.039, 0.057, phase));
-    return smoothstep(0.4, 0.95, frame.thunder) * (pulse + 0.32 * after) * 0.75;
+    return smoothstep(0.4, 0.95, thunder) * (pulse + 0.32 * after) * 0.75;
 }
 
 // Deterministic 3D storm-cell direction per lightning strike so clouds and sky
@@ -211,6 +217,17 @@ fn storm_flash_dir() -> vec3<f32> {
     let el = 0.18 + 0.38 * fract(sin(strike * 269.5 + 11.3) * 43758.5453);
     let h = sqrt(max(1.0 - el * el, 0.0));
     return vec3(cos(az) * h, el, sin(az) * h);
+}
+
+// Deterministic 3D world-space lightning bolt origin inside the unified troposphere
+// for Nubis3-style localized volumetric in-cloud sheet lightning.
+fn storm_flash_pos() -> vec3<f32> {
+    let strike = floor(frame.time * 0.14);
+    let dir = storm_flash_dir();
+    let horiz = normalize(vec2(dir.x, dir.z) + vec2(1e-4, 0.0));
+    let dist = mix(420.0, 1750.0, fract(sin(strike * 419.2 + 73.1) * 43758.5453));
+    let alt = mix(CLOUD_BASE + 65.0, CLOUD_BASE + 290.0, fract(sin(strike * 193.7 + 19.4) * 43758.5453));
+    return vec3(frame.camera_position.x + horiz.x * dist, alt, frame.camera_position.z + horiz.y * dist);
 }
 
 fn lunar_brightness() -> f32 {

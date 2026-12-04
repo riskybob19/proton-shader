@@ -26,5 +26,5 @@ fn entity(input: EntityInput) -> Surface {
     let local = surface_blocklight(input.position, input.light, 1.0, 1.0);
     let cave = 0.15 * (1.0 - sky * sky) * (1.0 - 0.7 * frame.darkness);
     let indirect = vec3(cave + 1.5 * frame.night_vision);
-    return surface_fog(vec4(albedo * (direct + ambient + local + indirect) / PHOTON_PI, alpha), input.position);
+    return surface_fog(vec4(albedo * (direct + ambient + local + indirect) / PI, alpha), input.position);
 }

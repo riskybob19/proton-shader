@@ -21,7 +21,7 @@ fn cloud_shadow_map_world_xz(shadow_uv: vec2<f32>) -> vec2<f32> {
     return s * CLOUD_SHADOW_WARP_K / (vec2(1.0) - abs(s));
 }
 const CLOUD_MIN_ELEVATION: f32 = -0.08;
-const CLOUD_ELEVATION_SPAN: f32 = 0.5 * PHOTON_PI - CLOUD_MIN_ELEVATION;
+const CLOUD_ELEVATION_SPAN: f32 = 0.5 * PI - CLOUD_MIN_ELEVATION;
 const CLOUD_MIN_Y: f32 = -0.08;
 
 // Conflict-free Nubis3 3D NVDF + JFA SDF + 3-param Beer Shadow Map + 16 km RGBA Weather Map
@@ -37,7 +37,7 @@ const CLOUD_MIN_Y: f32 = -0.08;
 //     .r = coverage, .g = precipitation/absorption, .b = cloud_type, .a = base_lift
 //   [896..1024, 0..128):  128x128 6.4 km Light-Space 3-Param Beer Shadow Map (50 m/texel)
 //     .r = s_front (m from CLOUD_TOP), .g = mean_ext, .b = total_tau, .a = s_back
-//   [0..1024, 384..448):  64x16x64 3D NVDF (16 horizontal 64x64 Y-slices, 183..423 m)
+//   [0..1024, 384..448):  64x16x64 3D NVDF (16 horizontal 64x64 Y-slices, unified 168..648 m troposphere)
 //     .r = dimensional_profile, .g = detail_type, .b = JFA sdf_dist, .a = voxel_sun_depth
 //   [0..512, 448..768):   Dense 1/4x1/4 screen-space cloud trace color (linear HDR rgb, transmittance)
 //   [512..1024, 448..768): Dense 1/4x1/4 screen-space cloud trace meta (hit_dist, layer, dither, valid)
@@ -61,9 +61,9 @@ const CLOUD_TRACE_MAX_H: i32 = 320;
 const NVDF_RES_XZ: f32 = 64.0;
 const NVDF_RES_Y: f32 = 16.0;
 const NVDF_CELL_XZ: f32 = 64.0;
-const NVDF_BASE_Y: f32 = 183.0;
-const NVDF_TOP_Y: f32 = 423.0;
-const NVDF_CELL_Y: f32 = 15.0;
+const NVDF_BASE_Y: f32 = 168.0;
+const NVDF_TOP_Y: f32 = 648.0;
+const NVDF_CELL_Y: f32 = 30.0;
 
 fn bsm_anchor_cell(cam_xz: vec2<f32>) -> vec2<f32> {
     return floor(cam_xz * (1.0 / BSM_CELL));
@@ -94,7 +94,7 @@ fn bsm_sample_raw(aux_tex: texture_2d<f32>, bsm_meta: vec4<f32>, top_xz: vec2<f3
     }
     let clamped = clamp(local_px, vec2(0.5), vec2(BSM_RES - 0.5));
     let uv = (vec2<f32>(BSM_ORIGIN) + clamped) / vec2<f32>(textureDimensions(aux_tex));
-    return textureSampleLevel(aux_tex, scattering_atlas_sampler, uv, 0.0);
+    return textureSampleLevel(aux_tex, cloud_noise_atlas_sampler, uv, 0.0);
 }
 
 // 1-fetch Beer Shadow Map optical depth (density-meters) from CLOUD_TOP down to `world`.
@@ -179,7 +179,7 @@ fn weather_map_sample_raw(aux_tex: texture_2d<f32>, wm_meta: vec4<f32>, world_xz
     }
     let clamped = clamp(local_px, vec2(0.5), vec2(WEATHER_MAP_RES - 0.5));
     let uv = (vec2<f32>(WEATHER_MAP_ORIGIN) + clamped) / vec2<f32>(textureDimensions(aux_tex));
-    return textureSampleLevel(aux_tex, scattering_atlas_sampler, uv, 0.0);
+    return textureSampleLevel(aux_tex, cloud_noise_atlas_sampler, uv, 0.0);
 }
 
 fn nvdf_anchor_cell(cam_xz: vec2<f32>) -> vec2<f32> {
@@ -224,7 +224,7 @@ fn nvdf_sample_slice(aux_tex: texture_2d<f32>, local_xz: vec2<f32>, slice_y: i32
     let clamped_xz = clamp(local_xz, vec2(0.5), vec2(NVDF_RES_XZ - 0.5));
     let origin = vec2<f32>(f32(NVDF_ORIGIN.x + sy * 64), f32(NVDF_ORIGIN.y));
     let uv = (origin + clamped_xz) / vec2<f32>(textureDimensions(aux_tex));
-    return textureSampleLevel(aux_tex, scattering_atlas_sampler, uv, 0.0);
+    return textureSampleLevel(aux_tex, cloud_noise_atlas_sampler, uv, 0.0);
 }
 
 fn nvdf_sample_trilinear(aux_tex: texture_2d<f32>, world_pos: vec3<f32>, anchor: vec2<f32>) -> vec4<f32> {
@@ -248,7 +248,7 @@ fn cloud_shadow_from_aux(aux_tex: texture_2d<f32>, position: vec3<f32>) -> f32 {
     let uv = cloud_shadow_map_uv(projected);
     let cell = vec2(0.5) + uv * vec2(CLOUD_MAP_WIDTH - 1.0, CLOUD_MAP_HEIGHT - 1.0)
         + CLOUD_MAP_ORIGIN;
-    return textureSampleLevel(aux_tex, scattering_atlas_sampler,
+    return textureSampleLevel(aux_tex, cloud_noise_atlas_sampler,
         cell / vec2<f32>(textureDimensions(aux_tex)), 0.0).r;
 }
 

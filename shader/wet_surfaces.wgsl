@@ -8,8 +8,8 @@ struct WetSurface {
 
 fn wet_ripple_height(uv: vec2<f32>) -> f32 {
     let t = 0.10 * frame.time;
-    let a = textureSampleLevel(wave_noise, wave_noise_sampler, uv + vec2(0.6, 0.8) * t, 0.0).g;
-    let b = textureSampleLevel(wave_noise, wave_noise_sampler, uv + vec2(-0.385, -0.923) * t, 0.0).g;
+    let a = textureSampleLevel(surface_noise, surface_noise_sampler, uv + vec2(0.6, 0.8) * t, 0.0).g;
+    let b = textureSampleLevel(surface_noise, surface_noise_sampler, uv + vec2(-0.385, -0.923) * t, 0.0).g;
     return 0.5 * (a + b);
 }
 
@@ -45,30 +45,17 @@ fn apply_wet_surface(input: MaterialInput, normal: vec3<f32>, porosity: f32) -> 
     var film = 0.0;
     var wet_normal = normal;
 
-    // Capillary-fringe wet shorelines along sea-level banks (y = 62..63.35) and emergent sandbars:
-    // darkens porous sand/dirt/stone and adds a damp specular sheen without wetting dry inland y>=63 plains.
-    if input.light.y > 0.65 && porosity > 0.20 && world.y >= 61.95 && world.y <= 63.45 {
-        let wave_wobble = (textureSampleLevel(wave_noise, wave_noise_sampler, world.xz * 0.09, 0.0).g - 0.5) * 0.22;
-        let bank_band = select(0.0, 1.0 - smoothstep(62.82, 63.35, world.y + wave_wobble), abs(input.normal.y) < 0.5);
-        let bar_band = select(0.0, 1.0 - smoothstep(62.72, 63.26, world.y + wave_wobble * 0.5), input.normal.y > 0.9);
-        let capillary = max(bank_band, bar_band) * smoothstep(0.65, 0.90, input.light.y);
-        if capillary > 0.001 {
-            darkening *= 1.0 - capillary * (0.28 + 0.34 * porosity);
-            film = max(film, capillary * (0.34 + 0.24 * (1.0 - porosity)));
-        }
-    }
-
     if frame.wetness <= 0.0 || frame.temperature < 0.15
         || frame.downfall <= 0.0 || input.normal.y < 0.95 || input.light.y < 0.72 {
         return WetSurface(darkening, film, wet_normal);
     }
 
     // Two-octave puddle field at natural Minecraft block scale (~6-10m puddle clusters with ~2-3m
-    // organic lobes) using .a (ch1 med 0.533) + rotated .r (ch0 med 0.427) of LA wave_noise.
+    // organic lobes) using .a (ch1 med 0.533) + rotated .r (ch0 med 0.427) of LA surface_noise.
     // Standing liquid puddles retain mirror smoothness for crisp Terrain SSR & distinct wet/dry rims.
-    let broad = textureSampleLevel(wave_noise, wave_noise_sampler, world.xz * 0.062, 0.0).a;
+    let broad = textureSampleLevel(surface_noise, surface_noise_sampler, world.xz * 0.062, 0.0).a;
     let rot_xz = vec2(world.x * 0.80 - world.z * 0.60, world.x * 0.60 + world.z * 0.80);
-    let detail = textureSampleLevel(wave_noise, wave_noise_sampler, rot_xz * 0.185 + vec2(0.37, 0.61), 0.0).r;
+    let detail = textureSampleLevel(surface_noise, surface_noise_sampler, rot_xz * 0.185 + vec2(0.37, 0.61), 0.0).r;
     let puddle_field = 0.70 * broad + 0.30 * detail;
 
     let exposure = smoothstep(0.72, 0.96, input.light.y);

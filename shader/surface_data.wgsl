@@ -1,5 +1,4 @@
 override contact_ao: f32 = 0.65;
-override terrain_reflections: bool = true;
 
 // Keep the payload within 24 exact integer bits:
 //   bits  0..11: reflectance RGB (4 bits each, sqrt-encoded; 0x001u = foliage, 0x002u = log/trunk)

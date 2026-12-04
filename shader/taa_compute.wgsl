@@ -36,32 +36,38 @@ fn taa_ycocg_to_rgb(ycocg: vec3<f32>) -> vec3<f32> {
     return vec3(r, g, b);
 }
 
-// 5-tap Catmull-Rom history filter (upstream Photon catmull_rom_filter_fast_rgb)
-// eliminates bilinear texture smearing during camera motion.
+// Standard 5-tap Catmull-Rom cubic spline history reconstruction (Jimenez / MJP 2014):
+// evaluates the 4x4 Catmull-Rom kernel via 5 bilinear taps to prevent panning blur.
 fn catmull_rom_taa_history(uv: vec2<f32>, size: vec2<i32>) -> vec3<f32> {
-    let res = vec2<f32>(size);
-    let pos = uv * res;
-    let center = floor(pos - 0.5) + 0.5;
-    let f = pos - center;
-    let f2 = f * f;
-    let f3 = f2 * f;
-    let w0 = f2 - 0.5 * (f3 + f);
-    let w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
-    let w3 = 0.5 * (f3 - f2);
-    let w2 = 1.0 - w0 - w1 - w3;
-    let w12 = w1 + w2;
-    let t0 = (center - 1.0) / res;
-    let t12 = (center + w2 / max(w12, vec2(1e-5))) / res;
-    let t3 = (center + 2.0) / res;
-    let c0 = textureSampleLevel(taa_history_previous, scattering_atlas_sampler, vec2(t12.x, t0.y), 0.0).rgb;
-    let c1 = textureSampleLevel(taa_history_previous, scattering_atlas_sampler, vec2(t0.x, t12.y), 0.0).rgb;
-    let c2 = textureSampleLevel(taa_history_previous, scattering_atlas_sampler, t12, 0.0).rgb;
-    let c3 = textureSampleLevel(taa_history_previous, scattering_atlas_sampler, vec2(t3.x, t12.y), 0.0).rgb;
-    let c4 = textureSampleLevel(taa_history_previous, scattering_atlas_sampler, vec2(t12.x, t3.y), 0.0).rgb;
-    let sum = c0 * (w12.x * w0.y) + c1 * (w0.x * w12.y) + c2 * (w12.x * w12.y)
-        + c3 * (w3.x * w12.y) + c4 * (w12.x * w3.y);
-    let norm = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    return max(sum / max(norm, 1e-5), vec3(0.0));
+    let dims = vec2<f32>(size);
+    let tc = uv * dims;
+    let base = floor(tc - 0.5) + 0.5;
+    let frac = tc - base;
+    let frac2 = frac * frac;
+    let frac3 = frac2 * frac;
+
+    let c0_w = -0.5 * frac3 + frac2 - 0.5 * frac;
+    let c1_w = 1.5 * frac3 - 2.5 * frac2 + 1.0;
+    let c2_w = -1.5 * frac3 + 2.0 * frac2 + 0.5 * frac;
+    let c3_w = 0.5 * frac3 - 0.5 * frac2;
+
+    let mid_w = c1_w + c2_w;
+    let mid_off = c2_w / max(mid_w, vec2(1e-5));
+    let inv_dims = 1.0 / dims;
+    let uv0 = (base - 1.0) * inv_dims;
+    let uv12 = (base + mid_off) * inv_dims;
+    let uv3 = (base + 2.0) * inv_dims;
+
+    let s_top = textureSampleLevel(taa_history_previous, cloud_noise_atlas_sampler, vec2(uv12.x, uv0.y), 0.0).rgb;
+    let s_left = textureSampleLevel(taa_history_previous, cloud_noise_atlas_sampler, vec2(uv0.x, uv12.y), 0.0).rgb;
+    let s_mid = textureSampleLevel(taa_history_previous, cloud_noise_atlas_sampler, uv12, 0.0).rgb;
+    let s_right = textureSampleLevel(taa_history_previous, cloud_noise_atlas_sampler, vec2(uv3.x, uv12.y), 0.0).rgb;
+    let s_bot = textureSampleLevel(taa_history_previous, cloud_noise_atlas_sampler, vec2(uv12.x, uv3.y), 0.0).rgb;
+
+    let acc = s_top * (mid_w.x * c0_w.y) + s_left * (c0_w.x * mid_w.y) + s_mid * (mid_w.x * mid_w.y)
+        + s_right * (c3_w.x * mid_w.y) + s_bot * (mid_w.x * c3_w.y);
+    let w_sum = mid_w.x * c0_w.y + c0_w.x * mid_w.y + mid_w.x * mid_w.y + c3_w.x * mid_w.y + mid_w.x * c3_w.y;
+    return max(acc / max(w_sum, 1e-5), vec3(0.0));
 }
 
 // SIGGRAPH Asia 2024 k-DOP (18-DOP) Polytope Clipping (Ikkala et al.):

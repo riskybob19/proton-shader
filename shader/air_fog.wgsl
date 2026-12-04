@@ -106,11 +106,11 @@ fn cloud_terrain_sunbeams(ray: vec3<f32>, distance: f32, jitter: f32, sky_access
         return vec3(0.0);
     }
     let cos_vl = clamp(dot(ray, frame.light_direction), -1.0, 1.0);
-    let phase = 0.55 * photon_phase(cos_vl, 0.72) + 0.35 * photon_phase(cos_vl, 0.22) + 0.012;
+    let phase = 0.55 * hg_phase(cos_vl, 0.72) + 0.35 * hg_phase(cos_vl, 0.22) + 0.012;
     let stratus = cumulus_stratus();
     let humidity = cloud_weather().y;
     let mist = mix(0.60, 1.45, clamp(humidity * 0.65 + 0.50 * stratus + 0.35 * frame.rain, 0.0, 1.0))
-        * (1.0 - 0.50 * frame.thunder);
+        * (1.0 - 0.50 * effective_thunder());
     let cloud_mask = smoothstep(0.08, 0.45, cloud_cover);
     let path_scale = clamp(extent * (1.0 / 280.0), 0.0, 1.0);
     let beam_color = mix(direct_atmosphere_light(), vec3(0.88, 0.93, 1.0) * dot(direct_atmosphere_light(), frame.luminance), 0.25 * frame.rain);

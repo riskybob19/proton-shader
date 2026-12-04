@@ -25,5 +25,5 @@ fn pack_shadow_compare(uv: vec2<f32>, depth: f32, translucent: bool) -> f32 {
 }
 
 fn pack_shadow_gather(uv: vec2<f32>) -> vec4<f32> {
-    return textureGather(shadow_map, scattering_atlas_sampler, uv);
+    return textureGather(shadow_map, cloud_noise_atlas_sampler, uv);
 }

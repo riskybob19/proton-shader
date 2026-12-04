@@ -15,7 +15,7 @@ fn compute(input: ComputeInput) {
 
     let tile = vec2<i32>(input.cell.xy);
     let cw = cloud_weather();
-    let weather_key = frame.rain + 0.5 * frame.thunder + 1.5 * frame.sun_direction.y + 2.0 * cw.x + 2.0 * cw.y;
+    let weather_key = frame.rain + 0.5 * effective_thunder() + 1.5 * frame.sun_direction.y + 2.0 * cw.x + 2.0 * cw.y;
     let prev_meta = nvdf_read_meta(cloud_aux_previous);
     let refresh_ttl = textureLoad(cloud_aux_previous, NVDF_REFRESH_PIXEL, 0).x;
     let motion_len = length(frame.camera_motion);
@@ -71,7 +71,7 @@ fn compute(input: ComputeInput) {
         parallax_texels = ang_shift * (0.5 * ENV_WIDTH / CLOUD_ELEVATION_SPAN);
         if parallax_texels >= 0.22 {
             let prev_uv = raw_texel / vec2(ENV_WIDTH, ENV_HEIGHT);
-            history = textureSampleLevel(cloud_environment_map_previous, scattering_atlas_sampler, prev_uv, 0.0);
+            history = textureSampleLevel(cloud_environment_map_previous, cloud_noise_atlas_sampler, prev_uv, 0.0);
         }
     }
 

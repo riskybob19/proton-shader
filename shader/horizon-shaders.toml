@@ -1,10 +1,10 @@
 schema = 1
-id = "photon_prototype"
+id = "proton"
 name = "Proton"
-version = "1.7.1"
+version = "2.0.0"
 api = "0.2"
-description = "Proton — a high-performance native Horizon shader with cutting-edge Hi-Z & screen-space DDA reflections, Decima-inspired distant shadows, volumetric clouds & god rays, physical foliage/water optics, and RDR2 filmic grading."
-authors = ["Based on Photon by SixthSurge"]
+description = "Proton — a high-performance native Horizon shader with 8-wavelength spectral atmosphere, volumetric Nubis clouds, Hi-Z DDA reflections, Decima distant shadows, Moffat/Bortle-1 night skies, physical foliage & water optics, and RDR2 Filmic / Khronos PBR Neutral grading. (Tip: set Minecraft Vignette to Off for cleanest dark skies.)"
+authors = ["rickbob19"]
 shared = ["common.wgsl"]
 
 [frame]
@@ -22,7 +22,7 @@ files = ["atmosphere_read.wgsl", "clouds.wgsl", "environment.wgsl", "celestial.w
 
 [material]
 file = "material.wgsl"
-reads = ["sky_lighting", "cloud_environment_map", "cloud_aux", "taa_history_previous", "world_volumes_previous"]
+reads = ["sky_lighting", "cloud_environment_map", "cloud_aux", "taa_history_previous", "world_volumes_previous", "water_ocean_previous"]
 files = ["atmosphere_read.wgsl", "skylight_mapping.wgsl", "heightfield_common.wgsl", "trunk_volume_common.wgsl", "shadow_transmission.wgsl", "world_lighting.wgsl", "conductors.wgsl", "surface_data.wgsl", "wet_surfaces.wgsl", "environment.wgsl", "environment_read.wgsl", "cloud_shadow_read.wgsl", "reflection_options.wgsl", "reflection_history_read.wgsl", "water_options.wgsl", "water.wgsl", "translucent.wgsl", "shadow_projection.wgsl", "pack_shadow_read.wgsl"]
 
 [entity]
@@ -46,20 +46,8 @@ option = "classic_shadow_map"
 option = "native_water_mirror"
 
 [[textures]]
-id = "aces_output"
-file = "aces2.png"
-filter = "linear"
-wrap = "clamp"
-
-[[textures]]
-id = "scattering_atlas"
-file = "scattering.png"
-filter = "linear"
-wrap = "clamp"
-
-[[textures]]
-id = "wave_noise"
-file = "wave-noise.png"
+id = "surface_noise"
+file = "surface-noise.png"
 filter = "linear"
 wrap = "repeat"
 
@@ -76,8 +64,8 @@ filter = "linear"
 wrap = "clamp"
 
 [[textures]]
-id = "photon_noise"
-file = "photon-noise.png"
+id = "weather_noise"
+file = "weather-noise.png"
 filter = "linear"
 wrap = "repeat"
 
@@ -264,7 +252,7 @@ sprites = [
 [[tags]]
 id = "snow_and_ores"
 sprites = [
-    "minecraft:block/snow", "minecraft:block/powder_snow", "minecraft:block/grass_block_snow",
+    "minecraft:block/snow", "minecraft:block/powder_snow",
     "minecraft:block/diamond_ore", "minecraft:block/deepslate_diamond_ore",
     "minecraft:block/emerald_ore", "minecraft:block/deepslate_emerald_ore",
     "minecraft:block/gold_ore", "minecraft:block/deepslate_gold_ore",
@@ -295,12 +283,6 @@ size = [1024, 768]
 keep = "view"
 
 [[resource]]
-name = "reflection_history"
-format = "rgba16float"
-scale = 0.5
-keep = "view"
-
-[[resource]]
 name = "taa_history"
 format = "rgba16float"
 scale = 1.0
@@ -324,6 +306,12 @@ format = "r32uint"
 scale = 1.0
 keep = "view"
 
+[[resource]]
+name = "water_ocean"
+format = "rgba16float"
+size = [512, 256]
+keep = "view"
+
 [[before_world]]
 file = "atmosphere_compute.wgsl"
 dispatch = [130, 65, 1]
@@ -336,7 +324,7 @@ file = "environment_compute.wgsl"
 files = ["atmosphere_read.wgsl", "clouds.wgsl", "cloud_volume.wgsl", "environment.wgsl", "celestial.wgsl"]
 dispatch = [1024, 448, 1]
 workgroup = [8, 8, 1]
-reads = ["sky_lighting", "cloud_aux_previous", "cloud_environment_map_previous"]
+reads = ["sky_lighting", "cloud_aux_previous", "cloud_environment_map_previous", "world_volumes_previous"]
 writes = ["cloud_environment_map", "cloud_aux"]
 
 [[before_world]]
@@ -383,16 +371,6 @@ output = "depth_hiz_4"
 files = ["surface_data.wgsl", "shadow_projection.wgsl"]
 
 [[post]]
-file = "fog_compute.wgsl"
-name = "Half-resolution Hi-Z stochastic SSR, SMEM ray reuse, and ReBLUR reflection TAA"
-compute = true
-dispatch = "pixels"
-workgroup = [8, 8, 1]
-reads = ["sky_lighting", "cloud_environment_map", "reflection_history_previous", "taa_history_previous"]
-writes = ["reflection_history"]
-files = ["atmosphere_read.wgsl", "environment.wgsl", "environment_read.wgsl", "surface_data.wgsl", "reflection_options.wgsl", "reflection_history_read.wgsl", "reflection_history_write.wgsl"]
-
-[[post]]
 file = "cloud_screen_trace.wgsl"
 name = "Dense quarter-res cloud trace (100% SIMD)"
 compute = true
@@ -408,7 +386,7 @@ name = "Screen-space cloud temporal resolve (0.5x / 1.0x)"
 compute = true
 dispatch = "pixels"
 workgroup = [8, 8, 1]
-reads = ["sky_lighting", "cloud_aux", "cloud_environment_map", "cloud_screen_history_previous"]
+reads = ["sky_lighting", "cloud_aux", "cloud_aux_previous", "cloud_environment_map", "cloud_screen_history_previous"]
 writes = ["cloud_screen_history"]
 files = ["atmosphere_read.wgsl", "clouds.wgsl", "environment.wgsl", "environment_read.wgsl"]
 
@@ -441,7 +419,7 @@ writes = ["gi_history"]
 file = "composite.wgsl"
 name = "Terrain effects and depth-aware volume resolve"
 output = "taa_current"
-reads = ["sky_lighting", "cloud_aux", "cloud_environment_map", "cloud_screen_history", "reflection_history", "gi_history", "world_volumes"]
+reads = ["sky_lighting", "cloud_aux", "cloud_environment_map", "cloud_screen_history", "gi_history", "world_volumes"]
 files = ["atmosphere_read.wgsl", "shadow_transmission.wgsl", "clouds.wgsl", "air_fog_common.wgsl", "air_fog.wgsl", "underwater_fog.wgsl", "environment.wgsl", "cloud_shadow_read.wgsl", "rainbow.wgsl", "celestial.wgsl", "surface_data.wgsl", "skylight_mapping.wgsl", "environment_read.wgsl", "terrain_effects.wgsl", "heightfield_common.wgsl", "shadow_projection.wgsl", "pack_shadow_read.wgsl"]
 
 [[post]]
@@ -471,6 +449,25 @@ workgroup = [8, 8, 1]
 reads = ["taa_history_previous"]
 writes = ["taa_history"]
 files = ["antialias.wgsl"]
+
+[[post]]
+file = "water_fft_h.wgsl"
+name = "JONSWAP+TMA 3-cascade horizontal 1D IFFT"
+compute = true
+dispatch = [384, 128, 1]
+workgroup = [128, 1, 1]
+writes = ["cloud_aux"]
+files = ["water_fft_common.wgsl"]
+
+[[post]]
+file = "water_fft_v.wgsl"
+name = "JONSWAP+TMA 3-cascade vertical 1D IFFT"
+compute = true
+dispatch = [384, 128, 1]
+workgroup = [1, 128, 1]
+reads = ["cloud_aux"]
+writes = ["water_ocean"]
+files = ["water_fft_common.wgsl"]
 
 [[post]]
 file = "bloom_combine.wgsl"
@@ -565,7 +562,7 @@ default = 1.0
 id = "color_grading"
 name = "Color grading"
 type = "choice"
-values = ["Photon", "RDR2 Filmic"]
+values = ["RDR2 Filmic", "Khronos PBR Neutral"]
 default = "RDR2 Filmic"
 
 [[options]]
@@ -659,18 +656,6 @@ type = "bool"
 default = true
 
 [[options]]
-id = "terrain_reflections"
-name = "Terrain reflections"
-type = "bool"
-default = true
-
-[[options]]
-id = "screen_space_reflections"
-name = "Screen-space terrain reflections"
-type = "bool"
-default = true
-
-[[options]]
 id = "entity_lighting"
 name = "Entity lighting"
 type = "bool"
@@ -698,7 +683,7 @@ default = 0.75
 id = "galaxy_enabled"
 name = "Galaxy"
 type = "bool"
-default = false
+default = true
 
 [[options]]
 id = "end_sun"
@@ -738,12 +723,6 @@ type = "bool"
 default = true
 
 [[options]]
-id = "rough_reflections"
-name = "Rough terrain reflections"
-type = "bool"
-default = true
-
-[[options]]
 id = "temporal_reflections"
 name = "Temporal reflections"
 type = "bool"
@@ -753,7 +732,7 @@ default = true
 id = "water_displacement"
 name = "Water vertex waves"
 type = "bool"
-default = false
+default = true
 
 [[options]]
 id = "water_parallax"
@@ -806,13 +785,6 @@ id = "neural_clouds"
 name = "Neural cloud scattering"
 type = "bool"
 default = true
-
-[[options]]
-id = "atmosphere_model"
-name = "Atmosphere model"
-type = "choice"
-values = ["Spectral Hillaire (8-Band)", "Bruneton LUT (Classic)"]
-default = "Spectral Hillaire (8-Band)"
 
 [[options]]
 id = "heat_distortion"
@@ -883,7 +855,7 @@ items = ["volumetric_clouds", "full_res_clouds", "neural_clouds", "cloud_cover",
 [[pages]]
 id = "sky_weather"
 name = "Sky and weather"
-items = ["atmosphere_model", "heat_distortion", "rain_opacity", "snow_opacity", "rainbows", "aurora_mode", "galaxy_enabled", "end_sun"]
+items = ["heat_distortion", "rain_opacity", "snow_opacity", "rainbows", "aurora_mode", "galaxy_enabled", "end_sun"]
 
 [[pages]]
 id = "water"
@@ -898,7 +870,7 @@ items = ["underwater_fog", "snells_window", "underwater_marine_snow", "underwate
 [[pages]]
 id = "materials"
 name = "Materials and reflections"
-items = ["bump_strength", "labpbr_maps", "labpbr_pom", "wet_surfaces", "terrain_reflections", "screen_space_reflections", "rough_reflections", "temporal_reflections", "translucent_refraction"]
+items = ["bump_strength", "labpbr_maps", "labpbr_pom", "wet_surfaces", "temporal_reflections", "translucent_refraction"]
 
 [[pages]]
 id = "display"

@@ -61,7 +61,7 @@ fn underwater_caustic_curtain(coord: vec2<f32>, t: f32) -> f32 {
     return c * c * c;
 }
 
-// Photon uses separate absorption and scattering below the waterline.
+// Separate Beer-Lambert absorption and in-scattering below the waterline.
 fn raymarch_underwater(ray: vec3<f32>, distance: f32, jitter: f32) -> AirFog {
     let travel = min(distance, 64.0);
     if travel <= 0.0 {
@@ -96,9 +96,9 @@ fn raymarch_underwater(ray: vec3<f32>, distance: f32, jitter: f32) -> AirFog {
     let transmission = exp(-extinction * step_size);
     let integral = scattering_rgb * (1.0 - transmission) / extinction;
     let cos_vl = clamp(dot(ray, refr_sun), -1.0, 1.0);
-    let petzold = 0.45 * photon_phase(cos_vl, 0.84) + 0.55 * photon_phase(cos_vl, 0.35);
+    let petzold = 0.45 * hg_phase(cos_vl, 0.84) + 0.55 * hg_phase(cos_vl, 0.35);
     let direct = direct_atmosphere_light() * (cloud_shadow(vec3(0.0)) * access) * petzold;
-    let ambient = photon_ambient_irradiance() * PHOTON_ISOTROPIC * access;
+    let ambient = sky_ambient_irradiance() * INV_FOUR_PI * access;
     let curtain_gain = select(0.0, wave_strength * (1.0 - 0.65 * frame.rain), water_caustics);
     var result = AirFog(vec3(0.0), vec3(1.0));
     for (var i = 0u; i < steps; i += 1u) {

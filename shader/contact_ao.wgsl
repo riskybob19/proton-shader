@@ -17,7 +17,7 @@ struct GtaoDirResult {
 
 // EGSR 2023 Visibility Bitmask AO (Therrien & Levesque) with cosine-weighted
 // 32-sector hemisphere encoding, finite voxel thickness, radiance/translucency-aware
-// foliage occlusion, and free Photon-style horizon silhouette openness (ambient_sss).
+// foliage occlusion, and horizon silhouette openness (ambient_sss).
 fn gtao_bitmask_dir(center: vec3<f32>, toward_eye: vec3<f32>, tangent: vec3<f32>,
     normal: vec3<f32>, cos_gamma: f32, sin_gamma: f32, uv: vec2<f32>, step_uv: vec2<f32>,
     size: vec2<f32>, radius: f32, thickness: f32, jitter: f32, steps: u32,
@@ -409,7 +409,7 @@ fn post(input: PostInput) -> vec4<f32> {
         var sss_sum = 0.0;
         var bent = vec3(0.0);
         for (var slice = 0u; slice < slices; slice += 1u) {
-            let angle = (f32(slice) + jitter) * PHOTON_PI / f32(slices);
+            let angle = (f32(slice) + jitter) * PI / f32(slices);
             let tangent = right * cos(angle) + up * sin(angle);
             let axis = cross(toward_eye, tangent);
             let projected_normal = surface.normal - axis * dot(surface.normal, axis);
@@ -430,7 +430,7 @@ fn post(input: PostInput) -> vec4<f32> {
             let res_neg = gtao_bitmask_dir(center, toward_eye, tangent, surface.normal, cos_gamma, sin_gamma, uv, -step_uv, size, radius, thickness, start, steps, ref_rad, check_radiance);
             let res_pos = gtao_bitmask_dir(center, toward_eye, tangent, surface.normal, cos_gamma, sin_gamma, uv, step_uv, size, radius, thickness, start, steps, ref_rad, check_radiance);
             let bitmask = res_neg.bitmask | res_pos.bitmask;
-            // Free silhouette-edge openness (upstream Photon ambient_sss): positive when the
+            // Free silhouette-edge openness (ambient_sss): positive when the
             // horizon drops behind the viewer tangent plane (outer leaf rims, grass tips).
             sss_sum += (max(-res_neg.max_cos, 0.0) + max(-res_pos.max_cos, 0.0)) * 0.5;
             let left_open = 16.0 - f32(countOneBits(bitmask & 0x0000ffffu));
@@ -439,7 +439,7 @@ fn post(input: PostInput) -> vec4<f32> {
             let weighted = slice_vis * normal_length;
             sum += weighted;
             open_sum += normal_length;
-            let delta = ((right_open - left_open) * (1.0 / 32.0)) * (0.5 * PHOTON_PI);
+            let delta = ((right_open - left_open) * (1.0 / 32.0)) * (0.5 * PI);
             // |delta| <= pi/4: 2-term Taylor polynomial is accurate to <0.0003 rad with zero SFU trig.
             let d2 = delta * delta;
             let cd = 1.0 - 0.5 * d2 + (1.0 / 24.0) * d2 * d2;

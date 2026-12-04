@@ -28,11 +28,11 @@ fn cloud_catmull_rom_history(raw_texel: vec2<f32>, c_min: vec4<f32>, c_max: vec4
     let t0 = clamp((center - 1.0) / res, uv_min, uv_max);
     let t12 = clamp((center + w2 / max(w12, vec2(1e-5))) / res, uv_min, uv_max);
     let t3 = clamp((center + 2.0) / res, uv_min, uv_max);
-    let s0 = textureSampleLevel(cloud_environment_map_previous, scattering_atlas_sampler, vec2(t12.x, t0.y), 0.0);
-    let s1 = textureSampleLevel(cloud_environment_map_previous, scattering_atlas_sampler, vec2(t0.x, t12.y), 0.0);
-    let s2 = textureSampleLevel(cloud_environment_map_previous, scattering_atlas_sampler, t12, 0.0);
-    let s3 = textureSampleLevel(cloud_environment_map_previous, scattering_atlas_sampler, vec2(t3.x, t12.y), 0.0);
-    let s4 = textureSampleLevel(cloud_environment_map_previous, scattering_atlas_sampler, vec2(t12.x, t3.y), 0.0);
+    let s0 = textureSampleLevel(cloud_environment_map_previous, cloud_noise_atlas_sampler, vec2(t12.x, t0.y), 0.0);
+    let s1 = textureSampleLevel(cloud_environment_map_previous, cloud_noise_atlas_sampler, vec2(t0.x, t12.y), 0.0);
+    let s2 = textureSampleLevel(cloud_environment_map_previous, cloud_noise_atlas_sampler, t12, 0.0);
+    let s3 = textureSampleLevel(cloud_environment_map_previous, cloud_noise_atlas_sampler, vec2(t3.x, t12.y), 0.0);
+    let s4 = textureSampleLevel(cloud_environment_map_previous, cloud_noise_atlas_sampler, vec2(t12.x, t3.y), 0.0);
     let sum = s0 * (w12.x * w0.y) + s1 * (w0.x * w12.y) + s2 * (w12.x * w12.y)
         + s3 * (w3.x * w12.y) + s4 * (w12.x * w3.y);
     let norm = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
@@ -71,14 +71,20 @@ fn nvdf_update_voxel(pixel: vec2<i32>, weather_key: f32) {
     let w_center = sample_weather_map(cloud_aux_previous, wm_meta, world.xz);
     let center_prof = nubis_dimensional_profile_weather(world, world.y, w_center);
 
-    // Conservative 5-tap sub-cell occupancy envelope prevents SDF skipping past thin <64m wisps.
+    // Conservative sub-cell horizontal & vertical occupancy envelope covers the full 64x30x64 m
+    // voxel half-extents so JFA-SDF never clips thin mid-altitude altocumulus or cumulus rims.
     var dp_cons = center_prof.x;
     if dp_cons <= 0.002 && volumetric_clouds && cloud_cover > 0.0 {
-        let off = 22.0;
-        let d0 = nubis_dimensional_profile_weather(world + vec3( off, 0.0,  off), world.y, sample_weather_map(cloud_aux_previous, wm_meta, world.xz + vec2( off,  off))).x;
-        let d1 = nubis_dimensional_profile_weather(world + vec3(-off, 0.0,  off), world.y, sample_weather_map(cloud_aux_previous, wm_meta, world.xz + vec2(-off,  off))).x;
-        let d2 = nubis_dimensional_profile_weather(world + vec3( off, 0.0, -off), world.y, sample_weather_map(cloud_aux_previous, wm_meta, world.xz + vec2( off, -off))).x;
-        let d3 = nubis_dimensional_profile_weather(world + vec3(-off, 0.0, -off), world.y, sample_weather_map(cloud_aux_previous, wm_meta, world.xz + vec2(-off, -off))).x;
+        let dy_lo = nubis_dimensional_profile_weather(world - vec3(0.0, 16.0, 0.0), world.y - 16.0, w_center).x;
+        let dy_hi = nubis_dimensional_profile_weather(world + vec3(0.0, 16.0, 0.0), world.y + 16.0, w_center).x;
+        dp_cons = max(dp_cons, max(dy_lo, dy_hi));
+    }
+    if dp_cons <= 0.002 && volumetric_clouds && cloud_cover > 0.0 {
+        let off = 32.0;
+        let d0 = nubis_dimensional_profile_weather(world + vec3( off,  14.0,  off), world.y + 14.0, sample_weather_map(cloud_aux_previous, wm_meta, world.xz + vec2( off,  off))).x;
+        let d1 = nubis_dimensional_profile_weather(world + vec3(-off, -14.0,  off), world.y - 14.0, sample_weather_map(cloud_aux_previous, wm_meta, world.xz + vec2(-off,  off))).x;
+        let d2 = nubis_dimensional_profile_weather(world + vec3( off, -14.0, -off), world.y - 14.0, sample_weather_map(cloud_aux_previous, wm_meta, world.xz + vec2( off, -off))).x;
+        let d3 = nubis_dimensional_profile_weather(world + vec3(-off,  14.0, -off), world.y + 14.0, sample_weather_map(cloud_aux_previous, wm_meta, world.xz + vec2(-off, -off))).x;
         dp_cons = max(dp_cons, max(max(d0, d1), max(d2, d3)));
     }
 
@@ -136,28 +142,26 @@ fn nvdf_update_voxel(pixel: vec2<i32>, weather_key: f32) {
         }
     }
 
-    // Amortized 5-tap solar optical depth (density-meters) baked directly into voxel
-    // alpha only for occupied / 1-cell-border voxels (empty air voxels are never read
-    // for nvdf.a during marching -> skips ~75% of 3D trilinear texture loads with zero
-    // visual change!).
+    // Amortized 6-tap Nubis3 exponential 3D solar optical depth (density-meters) baked into
+    // voxel alpha only for occupied / 1-cell-border voxels (~4k voxels/frame).
+    // Sampling the analytic 3D dimensional profile + 2D weather map directly (1 fetch/tap vs 2
+    // for trilinear NVDF) gives continuous vertical accuracy with zero 1/light.y sunset banding
+    // and captures multi-cloud cast shadows out to ~550 m in true 3D!
     var sun_depth = 0.0;
     let light = frame.light_direction;
     let needs_sun = dp_cons > 0.002 || sdf <= NVDF_CELL_XZ * 1.45;
-    if needs_sun && light.y > 0.02 {
-        var dists = array<f32, 5>(18.0, 44.0, 88.0, 155.0, 250.0);
-        var segs = array<f32, 5>(20.0, 32.0, 52.0, 76.0, 102.0);
-        for (var s = 0u; s < 5u; s += 1u) {
-            let sp = world + light * dists[s];
+    if needs_sun && light.y > -0.02 {
+        let sun_dir = normalize(vec3(light.x, max(light.y, 0.02), light.z));
+        var dists = array<f32, 6>(18.0, 50.0, 108.0, 205.0, 355.0, 560.0);
+        var segs = array<f32, 6>(22.0, 40.0, 68.0, 112.0, 175.0, 240.0);
+        for (var s = 0u; s < 6u; s += 1u) {
+            let sp = world + sun_dir * dists[s];
             if sp.y >= CLOUD_BASE && sp.y <= CLOUD_TOP {
-                var s_dp = 0.0;
-                if prev_valid && nvdf_in_bounds(sp, prev_meta.xy) {
-                    s_dp = nvdf_sample_trilinear(cloud_aux_previous, sp, prev_meta.xy).r;
-                } else {
-                    s_dp = nubis_dimensional_profile_weather(sp, sp.y, sample_weather_map(cloud_aux_previous, wm_meta, sp.xz)).x;
-                }
-                let core_dens = max(0.0, s_dp - 0.05);
-                let thick_boost = (1.0 + 0.95 * smoothstep(0.24, 0.72, s_dp)) * (1.0 + 0.30 * w_center.g);
-                sun_depth += core_dens * segs[s] * 0.38 * thick_boost;
+                let sw = sample_weather_map(cloud_aux_previous, wm_meta, sp.xz);
+                let s_dp = nubis_dimensional_profile_weather(sp, sp.y, sw).x;
+                let core_dens = max(0.0, s_dp - 0.04);
+                let thick_boost = (1.0 + 0.90 * smoothstep(0.24, 0.72, s_dp)) * (1.0 + 0.30 * sw.g);
+                sun_depth += core_dens * segs[s] * 0.36 * thick_boost;
             }
         }
         // Smooth temporal stability on voxel solar optical depth when matching same world voxel.
@@ -198,34 +202,32 @@ fn bsm_update_texel(pixel: vec2<i32>, weather_key: f32) {
 
     let top_xz = bsm_pixel_world_xz(local_px, anchor);
     let inv_ly = 1.0 / max(light.y, 0.09);
-    let bsm_travel = min((CLOUD_TOP - CLOUD_BASE) * inv_ly, 1600.0);
-    let drift = cloud_drift(frame.time, 0u);
-    let drift3 = vec3(drift.x, 0.0, drift.y);
+    let bsm_travel = min((CLOUD_TOP - CLOUD_BASE) * inv_ly, 2200.0);
 
-    // 100% deterministic midpoint integration + trilinear 3D Alligator noise (zero temporal
-    // jitter!) so 50m Beer Shadow Map texels never pulse or flicker inside overhead clouds.
-    const BSM_STEPS: u32 = 8u;
+    // 16-step Beer Shadow Map across the unified 480 m troposphere for smooth sub-cloud god rays.
+    const BSM_STEPS: u32 = 16u;
     let seg_len = bsm_travel / f32(BSM_STEPS);
     var total_tau = 0.0;
     var s_front = bsm_travel;
     var s_back = 0.0;
+    var prev_dp = 0.0;
+    var prev_s = 0.0;
     for (var i = 0u; i < BSM_STEPS; i += 1u) {
-        let s_start = f32(i) * seg_len;
-        let s_mid = s_start + 0.5 * seg_len;
+        let s_mid = (f32(i) + 0.5) * seg_len;
         let p = vec3(top_xz.x, CLOUD_TOP, top_xz.y) - light * s_mid;
         let w = sample_weather_map(cloud_aux_previous, wm_meta, p.xz);
         let dp = nubis_dimensional_profile_weather(p, p.y, w).x;
         if dp > 0.012 {
-            let n_macro = cloud_noise4((p + drift3) * 0.0046);
-            let puff = 0.62 * n_macro.r + 0.38 * n_macro.g;
-            let eff_dp = max(0.0, dp - (1.0 - puff) * 0.28 * (1.0 - dp));
-            if eff_dp > 0.008 {
-                let thick_boost = (1.0 + 0.85 * smoothstep(0.24, 0.72, dp)) * (1.0 + 0.35 * w.g);
-                total_tau += eff_dp * seg_len * 0.38 * thick_boost;
-                s_front = min(s_front, s_start);
-                s_back = max(s_back, s_start + seg_len);
+            let thick_boost = (1.0 + 0.85 * smoothstep(0.24, 0.72, dp)) * (1.0 + 0.35 * w.g);
+            total_tau += max(0.0, dp - 0.02) * seg_len * 0.36 * thick_boost;
+            if s_front >= bsm_travel - 1e-3 {
+                let frac = clamp((0.012 - prev_dp) / max(dp - prev_dp, 1e-4), 0.0, 1.0);
+                s_front = mix(prev_s, s_mid, frac);
             }
+            s_back = max(s_back, s_mid + 0.5 * seg_len);
         }
+        prev_dp = dp;
+        prev_s = s_mid;
     }
 
     var out_bsm = vec4(bsm_travel, 0.0, 0.0, bsm_travel);
@@ -254,6 +256,17 @@ fn bsm_update_texel(pixel: vec2<i32>, weather_key: f32) {
     textureStore(cloud_aux, pixel, out_bsm);
 }
 
+// Sample cached Decima terrain heightfield (512x512 @ 2m/texel inside world_volumes_previous)
+// for Skyscapes-inspired orographic mountain lift & standing leeward lenticular caps.
+fn hf_sample_orographic(world_xz: vec2<f32>, prev_anchor: vec2<f32>) -> vec2<f32> {
+    let uv = (world_xz * 0.5 - prev_anchor + vec2(256.0)) * (1.0 / 512.0);
+    if any(uv <= vec2(0.02)) || any(uv >= vec2(0.98)) {
+        return vec2(63.0, 0.0);
+    }
+    let s = textureSampleLevel(world_volumes_previous, cloud_noise_atlas_sampler, vec2(uv.x, uv.y * (512.0 / 768.0)), 0.0);
+    return vec2(s.r, s.g);
+}
+
 fn weather_map_update_texel(pixel: vec2<i32>, weather_key: f32) {
     if !clouds_low_active() || blocky_clouds {
         textureStore(cloud_aux, pixel, vec4(0.0, 0.0, 0.4, 0.35));
@@ -276,7 +289,35 @@ fn weather_map_update_texel(pixel: vec2<i32>, weather_key: f32) {
         }
     }
     let world_xz = weather_map_pixel_world_xz(local_px, anchor);
-    let weather = weather_map_synthesize(world_xz);
+    var weather = weather_map_synthesize(world_xz);
+
+    // Orographic mountain-lift & standing leeward lenticular cap synthesis (Skyscapes EG 2020):
+    // uses the existing +/-512m Decima terrain heightfield with zero extra raymarch cost.
+    let rel_cam = world_xz - frame.camera_position.xz;
+    if max(abs(rel_cam.x), abs(rel_cam.y)) < 470.0 {
+        let prev_anchor = floor((frame.camera_position.xz - frame.camera_motion.xz) * 0.5);
+        let wind_dir = normalize(cloud_drift(1.0, 0u) + vec2(0.001, 0.0));
+        let h_here = hf_sample_orographic(world_xz, prev_anchor);
+        let h_upwind = hf_sample_orographic(world_xz - wind_dir * 72.0, prev_anchor);
+        let conf = min(h_here.y, h_upwind.y);
+        if conf > 0.30 {
+            let hum = clamp(cloud_weather().y + 0.35 * frame.rain, 0.0, 1.0);
+            let peak = smoothstep(108.0, 195.0, max(h_here.x, h_upwind.x)) * smoothstep(0.30, 0.70, conf);
+            if peak > 0.005 {
+                let upslope = clamp((h_here.x - h_upwind.x) / 48.0, -1.0, 1.0);
+                // Windward adiabatic cooling condenses cap/banner clouds over high mountain faces.
+                let windward = max(upslope, 0.0) * smoothstep(112.0, 185.0, h_here.x);
+                let orog_boost = peak * windward * (0.18 + 0.24 * hum) * clamp(cloud_cover / 0.55, 0.25, 1.25);
+                // Leeward standing mountain-wave lenticular lens just downwind of tall ridges.
+                let leeward = max(-upslope, 0.0) * smoothstep(126.0, 200.0, h_upwind.x) * smoothstep(0.25, 0.78, weather_wind());
+                let lenticular = peak * leeward * (0.16 + 0.20 * hum) * clamp(cloud_cover / 0.55, 0.25, 1.25);
+                weather.r = clamp(weather.r + orog_boost + lenticular, 0.0, 0.98);
+                // Windward caps hug lower mountain shoulders; leeward lenticulars float higher & smoother.
+                weather.b = mix(weather.b, 0.22, clamp(lenticular * 2.4, 0.0, 0.85));
+                weather.a = clamp(weather.a - windward * peak * 0.28 + lenticular * 1.45, 0.0, 1.0);
+            }
+        }
+    }
     textureStore(cloud_aux, pixel, weather);
 }
 
@@ -287,7 +328,9 @@ fn compute(input: ComputeInput) {
     let cell = vec2<f32>(input.cell.xy);
     let pixel = vec2<i32>(input.cell.xy);
     let cw = cloud_weather();
-    let weather_key = frame.rain + 0.5 * frame.thunder + 1.5 * frame.sun_direction.y + 2.0 * cw.x + 2.0 * cw.y;
+    let cycle = weather_cycle();
+    let weather_key = frame.rain + 0.5 * effective_thunder() + 1.5 * frame.sun_direction.y
+        + 2.0 * cw.x + 2.0 * cw.y + 0.4 * weather_wind() + 0.25 * sin(cycle) + 0.25 * cos(cycle);
 
     // Region C: 64x16x64 3D NVDF + SDF + Voxel Sun Grid ([0..1024, 768..832)).
     if pixel.y >= NVDF_ORIGIN.y {
@@ -432,7 +475,7 @@ fn compute(input: ComputeInput) {
             history = p_c;
         } else {
             let prev_uv = raw_texel / vec2(ENV_WIDTH, ENV_HEIGHT);
-            history = textureSampleLevel(cloud_environment_map_previous, scattering_atlas_sampler, prev_uv, 0.0);
+            history = textureSampleLevel(cloud_environment_map_previous, cloud_noise_atlas_sampler, prev_uv, 0.0);
         }
         history_distance = old.x;
         weight = 1.0;

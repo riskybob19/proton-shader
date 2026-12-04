@@ -83,7 +83,7 @@ fn compute(input: ComputeInput) {
 
     if !above_clouds && ray.y < -0.075 {
         textureStore(cloud_aux, color_px, vec4(0.0, 0.0, 0.0, 1.0));
-        textureStore(cloud_aux, meta_px, vec4(0.0, 0.0, 0.5, 1.0));
+        textureStore(cloud_aux, meta_px, vec4(0.0, 0.0, 0.5, select(1.0, 0.5, depth > 0.0)));
         return;
     }
 
@@ -98,7 +98,7 @@ fn compute(input: ComputeInput) {
                 textureStore(cloud_aux, meta_px, vec4(0.0, 0.0, 0.5, 0.0));
                 return;
             }
-        } else if eye_y + max(ray.y, 0.0) * max_dist < MID_CLOUD_BASE - 1.0 && eye_y < MID_CLOUD_BASE {
+        } else if eye_y + max(ray.y, 0.0) * max_dist < CIRRUS_BASE - 1.0 && eye_y < CIRRUS_BASE {
             textureStore(cloud_aux, color_px, vec4(0.0, 0.0, 0.0, 1.0));
             textureStore(cloud_aux, meta_px, vec4(0.0, 0.0, 0.5, 0.0));
             return;
@@ -108,7 +108,7 @@ fn compute(input: ComputeInput) {
     // 4-channel Spatiotemporal Blue Noise (STBN) advancing cleanly once per tile cycle.
     let stbn_cycle = select(frame.frame_index >> 4u, frame.frame_index >> 2u, stride == 2);
     let stbn = sample_stbn(pixel, stbn_cycle);
-    let base_steps = select(16u, 20u, abs(ray.y) < 0.28);
+    let base_steps = select(18u, 24u, abs(ray.y) < 0.30);
     let steps = select(base_steps, 10u, depth > 0.0 && ray.y < -0.15);
     let clouds = cloud_layers_stbn(cloud_aux_previous, ray, max_dist, steps, stbn.r, stbn.g);
     let need_beams = depth <= 0.0 && clouds_low_active()
@@ -116,6 +116,8 @@ fn compute(input: ComputeInput) {
     let sunbeams = select(vec3(0.0), cloud_sunbeams(cloud_aux_previous, ray, stbn.b), need_beams);
     let fresh = vec4(max(clouds.color + sunbeams, vec3(0.0)), clamp(clouds.transmittance, 0.0, 1.0));
 
+    // Tag meta.w cleanly: 1.0 = open sky (depth <= 0), 0.5 = terrain-clipped (depth > 0), 0.0 = invalid.
+    let valid_tag = select(1.0, 0.5, depth > 0.0);
     textureStore(cloud_aux, color_px, fresh);
-    textureStore(cloud_aux, meta_px, vec4(clouds.distance, f32(clouds.layer), stbn.a, 1.0));
+    textureStore(cloud_aux, meta_px, vec4(clouds.distance, f32(clouds.layer), stbn.a, valid_tag));
 }

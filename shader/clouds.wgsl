@@ -40,6 +40,10 @@ fn cloud_linear(low: f32, high: f32, x: f32) -> f32 {
     return clamp((x - low) / (high - low), 0.0, 1.0);
 }
 
+fn cloud_remap(x: f32, old_lo: f32, old_hi: f32, new_lo: f32, new_hi: f32) -> f32 {
+    return new_lo + clamp((x - old_lo) / max(old_hi - old_lo, 1e-5), 0.0, 1.0) * (new_hi - new_lo);
+}
+
 fn cloud_square(x: f32) -> f32 {
     return x * x;
 }
@@ -48,13 +52,15 @@ fn cloud_lift(x: f32, amount: f32) -> f32 {
     return x * (1.0 + amount) / (1.0 + x * amount);
 }
 
-fn photon_cloud_noise(uv: vec2<f32>) -> vec4<f32> {
-    return textureSampleLevel(photon_noise, photon_noise_sampler, uv, 0.0);
+fn weather_map_noise(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(weather_noise, weather_noise_sampler, uv, 0.0);
 }
 
+// Atmospheric stability proxy: cool, calm boundary layers favor layered stratiform decks.
 fn cumulus_stratus() -> f32 {
-    return photon_dampen(cloud_linear(0.5, 1.0, 1.0 - cloud_weather().x))
-        * photon_dampen(1.0 - weather_wind());
+    let cool = smoothstep(0.55, 0.08, cloud_weather().x);
+    let calm = smoothstep(0.85, 0.10, weather_wind());
+    return cool * calm;
 }
 
 // Diurnal surface thermal convection curve (peaks mid-afternoon ~14:00, quiet at dawn/night).
@@ -63,25 +69,23 @@ fn diurnal_convection() -> f32 {
         * (1.0 - smoothstep(0.38, 0.58, frame.day_time));
 }
 
+// Sundqvist (1978) relative-humidity cloud-fraction parameterization coupled to
+// diurnal boundary-layer convection and user cloud_cover scaling.
 fn cumulus_coverage_range(stratus: f32) -> vec2<f32> {
-    let temperature = 1.0 - 0.15 * cloud_linear(0.6, 1.0, cloud_weather().x);
-    let humidity = cloud_weather().y;
-    let humidity_weight = 0.4 * humidity + 0.5 * humidity * humidity;
-    let variation = vec2(-0.12, 1.05) * (0.1 + 0.1 * weather_wind());
-    // Diurnal boundary-layer heating pops up fair-weather cumulus humilis on warm
-    // afternoons while letting weak-ridge mornings and evenings clear out cleanly.
-    // Strong anticyclonic subsidence (humidity <= 0.225, e.g. Day 4) caps thermals
-    // below the LCL so peak high-pressure days stay genuinely spotless.
-    let conv_lift = diurnal_convection() * (1.0 - 0.85 * stratus) * smoothstep(0.225, 0.30, humidity);
-    let slider_bias = max(cloud_cover - 0.55, 0.0) * 0.25;
-    let dry_rh = humidity + 0.075 * conv_lift + slider_bias + frame.rain * 0.6 + frame.thunder * 0.4;
-    let dry_min = smoothstep(0.28, 0.45, dry_rh);
-    let dry_max = smoothstep(0.25, 0.39, dry_rh);
-    let raw = temperature * humidity_weight + variation
-        + vec2(0.25, 0.28) * (stratus * stratus) + vec2(0.0, 0.06 * conv_lift);
-    let cover = clamp(raw * vec2(dry_min, dry_max), vec2(0.0), vec2(1.0));
-    // Preserve the prototype's coverage slider while using Photon's coverage model.
-    return min(vec2(1.0), cover * cloud_cover / 0.55);
+    let cw = cloud_weather();
+    let humidity = cw.y;
+    let conv_lift = diurnal_convection() * (1.0 - 0.80 * stratus) * smoothstep(0.22, 0.32, humidity);
+    let slider_bias = max(cloud_cover - 0.55, 0.0) * 0.24;
+    let rh_eff = clamp(humidity + 0.08 * conv_lift + slider_bias + 0.55 * frame.rain + 0.38 * effective_thunder(), 0.0, 0.99);
+    // Sundqvist cloud fraction: f = 1 - sqrt((1 - RH) / (1 - RH_crit)) above critical RH.
+    let rh_crit = mix(0.28, 0.22, stratus);
+    let excess = clamp((rh_eff - rh_crit) / max(1.0 - rh_crit, 0.1), 0.0, 1.0);
+    let base_frac = 1.0 - sqrt(max(1.0 - excess, 0.0));
+    let spread_gate = smoothstep(0.18, 0.34, rh_eff);
+    let spread = (0.12 + 0.10 * weather_wind() + 0.06 * conv_lift) * spread_gate;
+    let lo = clamp(base_frac * (0.68 + 0.24 * stratus) - spread * 0.35, 0.0, 1.0);
+    let hi = clamp(base_frac * (1.08 + 0.18 * stratus) + spread, lo, 1.0);
+    return min(vec2(1.0), vec2(lo, hi) * (cloud_cover / 0.55));
 }
 
 // 16 km 2D World-Space RGBA Weather Map synthesis:
@@ -101,100 +105,127 @@ fn weather_map_synthesize(world: vec2<f32>) -> vec4<f32> {
     let wind = weather_wind();
     let stratus_g = cumulus_stratus();
     let rain = frame.rain;
-    let thunder = frame.thunder;
+    let thunder = effective_thunder();
     let cycle = weather_cycle();
     let cycle_shift = vec2(cos(cycle), sin(cycle)) * 0.025;
 
-    // 1. Macro synoptic pressure & frontal systems (true 6-14 km wavelength using low-frequency .r).
-    //    photon-noise.png .r has p10=0.345..p90=0.655; .a has p10=0.427..p90=0.647.
-    let warp_r = smoothstep(0.32, 0.68, photon_cloud_noise(coord * 0.000018 + vec2(0.13, -0.27) + cycle_shift).r) - 0.5;
-    let warp_a = smoothstep(0.40, 0.66, photon_cloud_noise(coord * 0.000020 + vec2(-0.31, 0.19) - cycle_shift).a) - 0.5;
-    let syn_p = coord + vec2(warp_r, warp_a) * 2200.0;
-    let front_a = smoothstep(0.32, 0.68, photon_cloud_noise(syn_p * 0.000016 + vec2(0.07, 0.31) - cycle_shift * 0.5).r);
-    let front_b = smoothstep(0.32, 0.68, photon_cloud_noise((CLOUD_ROTATION * syn_p) * 0.000032 + vec2(-0.41, 0.19)).r);
-    let synoptic = smoothstep(0.18, 0.82, 0.62 * front_a + 0.38 * front_b);
+    // 1. Macro synoptic pressure & frontal systems (mesoscale 3-7 km corridors so players see
+    //    both sunlit open-sky clearings and lush multi-kilometer cumulus banks within view).
+    //    weather-noise.png .r has p10~0.34..p90~0.66; .a has p10~0.42..p90~0.65.
+    let warp_r = smoothstep(0.32, 0.68, weather_map_noise(coord * 0.000024 + vec2(0.13, -0.27) + cycle_shift).r) - 0.5;
+    let warp_a = smoothstep(0.40, 0.66, weather_map_noise(coord * 0.000028 + vec2(-0.31, 0.19) - cycle_shift).a) - 0.5;
+    let syn_p = coord + vec2(warp_r, warp_a) * 1650.0;
+    let front_a = smoothstep(0.32, 0.68, weather_map_noise(syn_p * 0.000026 + vec2(0.07, 0.31) - cycle_shift * 0.5).r);
+    let front_b = smoothstep(0.32, 0.68, weather_map_noise((CLOUD_ROTATION * syn_p) * 0.000052 + vec2(-0.41, 0.19)).r);
+    let synoptic = smoothstep(0.16, 0.84, 0.54 * front_a + 0.46 * front_b);
+    // Active rain/thunder brings frontal moisture directly overhead instead of leaving a 5 km hole.
+    let storm_front = clamp(rain * 0.85 + thunder * 0.80, 0.0, 1.0);
+    let eff_synoptic = clamp(mix(synoptic, max(synoptic, 0.58 + 0.34 * synoptic), storm_front), 0.0, 1.0);
 
     // 2. Spatially varying Cloud Type field (B channel): smooth kilometer-scale weather regimes
     //    using low-frequency .r & .a (never high-freq .g -> zero narrow stalagmite spikes!).
     //    Different quadrants of the 16 km sky naturally host stratus/stratocumulus rolls,
     //    cumulus humilis, mediocris cloud streets, congestus towers, and broad storm anvils.
-    let type_p = CLOUD_ROTATION * (coord - vec2(warp_r, warp_a) * 1400.0);
-    let type_macro = smoothstep(0.32, 0.68, photon_cloud_noise(type_p * 0.000018 + vec2(0.53, -0.17) + cycle_shift * 0.8).r);
-    let type_meso = smoothstep(0.40, 0.66, photon_cloud_noise(coord * 0.000034 + vec2(-0.29, 0.61)).a);
-    let type_spread = smoothstep(0.16, 0.84, mix(type_macro, type_meso, 0.25));
-    let instability = clamp(0.42 + 0.36 * temp + 0.22 * humidity - 0.30 * stratus_g, 0.12, 1.0);
-    var ctype = clamp(type_spread * (0.74 + 0.28 * instability) - 0.12 * stratus_g, 0.02, 0.82);
+    let type_p = CLOUD_ROTATION * (coord - vec2(warp_r, warp_a) * 1200.0);
+    let type_macro = smoothstep(0.32, 0.68, weather_map_noise(type_p * 0.000026 + vec2(0.53, -0.17) + cycle_shift * 0.8).r);
+    let type_meso = smoothstep(0.40, 0.66, weather_map_noise(coord * 0.000048 + vec2(-0.29, 0.61)).a);
+    let type_spread = smoothstep(0.14, 0.86, mix(type_macro, type_meso, 0.30));
+    let instability = clamp(0.46 + 0.34 * temp + 0.22 * humidity - 0.32 * stratus_g, 0.12, 1.0);
+    var ctype = clamp(type_spread * (0.76 + 0.26 * instability) - 0.14 * stratus_g, 0.04, 0.84);
 
     // Broad multi-kilometer convective storm systems punch into [0.84, 1.00] (Cb anvils).
-    let cell_seed = smoothstep(0.32, 0.68, photon_cloud_noise(syn_p * 0.000028 + vec2(-0.37, -0.51)).r);
-    let storm_nucleus = smoothstep(0.72 - 0.24 * rain - 0.18 * thunder, 0.94 - 0.18 * rain,
-        0.58 * cell_seed + 0.42 * front_b);
-    ctype = mix(ctype, clamp(0.85 + 0.15 * storm_nucleus, 0.0, 1.0),
-        storm_nucleus * (0.60 + 0.40 * max(instability, max(rain, thunder))));
-    let nimbo_pull = rain * (1.0 - storm_nucleus) * (1.0 - smoothstep(0.25, 0.65, ctype));
-    ctype = mix(ctype, 0.10, nimbo_pull * 0.65);
-    ctype = mix(ctype, max(ctype, 0.86), thunder * smoothstep(0.30, 0.70, synoptic) * 0.75);
-    // Dry high-pressure subsidence caps afternoon thermals at fair-weather cumulus humilis
-    // so stray dry-day puffs never turn into out-of-place storm anvils.
-    let dry_cap = smoothstep(0.26, 0.48, humidity + 0.5 * max(rain, thunder));
-    ctype = mix(min(ctype, 0.48), ctype, dry_cap);
+    // On clear sunny days (rain=0, thunder=0), cap peak convective towers around majestic
+    // sunlit cumulus congestus (~0.78) instead of black supercell thunderstorm walls.
+    let cell_seed = smoothstep(0.32, 0.68, weather_map_noise(syn_p * 0.000038 + vec2(-0.37, -0.51)).r);
+    let storm_nucleus = smoothstep(0.76 - 0.30 * rain - 0.24 * thunder, 0.96 - 0.22 * rain,
+        0.56 * cell_seed + 0.44 * front_b);
+    let storm_cap = mix(0.76, 1.00, clamp(rain * 0.85 + thunder * 0.90, 0.0, 1.0));
+    ctype = mix(ctype, clamp(0.82 + 0.18 * storm_nucleus, 0.0, storm_cap),
+        storm_nucleus * (0.50 + 0.50 * max(instability * 0.65, max(rain, thunder))));
+    let nimbo_pull = rain * (1.0 - storm_nucleus) * (1.0 - smoothstep(0.28, 0.68, ctype));
+    ctype = mix(ctype, 0.14, nimbo_pull * 0.58);
+    ctype = mix(ctype, max(ctype, 0.86), thunder * smoothstep(0.24, 0.66, eff_synoptic) * 0.78);
+    // Dry high-pressure subsidence keeps normal sunny days in classic fair-weather cumulus
+    // humilis/mediocris (ctype <= 0.58) while humid/stormy regimes build congestus & Cb anvils.
+    let dry_cap = smoothstep(0.34, 0.64, humidity + 0.55 * max(rain, thunder));
+    ctype = min(mix(min(ctype, 0.58), ctype, dry_cap), storm_cap);
 
     // 3. Multi-morphology horizontal Coverage (R channel) matched to local cloud type:
-    //    Strictly band-limited below Nyquist of the 62.5 m Weather Map grid (wavelength >= 180 m)
-    //    so drifting clouds glide smoothly across texels with zero aliasing/popping, while all
-    //    sub-125 m billowy and wispy detail is carved cleanly at full resolution by the 3D up-rezzer.
+    //    Distinct, plump 300-550 m cumulus clusters separated by crisp open blue sky.
     let flow = normalize(cloud_drift(1.0, 0u) + vec2(0.001, 0.0));
     let cross_v = vec2(-flow.y, flow.x);
     let u_wind = dot(coord, flow);
     let v_wind = dot(coord, cross_v);
 
-    let puffs_a = smoothstep(0.41, 0.66, photon_cloud_noise(coord * 0.00018).a);
-    let puffs_b = smoothstep(0.33, 0.67, photon_cloud_noise((CLOUD_ROTATION * coord) * 0.00024 + vec2(0.23, 0.47)).r);
-    let puffs = clamp(0.78 * puffs_a + 0.22 * puffs_b, 0.0, 1.0);
+    let puffs_a = smoothstep(0.35, 0.69, weather_map_noise(coord * 0.00021).a);
+    let puffs_b = smoothstep(0.30, 0.70, weather_map_noise((CLOUD_ROTATION * coord) * 0.00038 + vec2(0.23, 0.47)).r);
+    let puffs = smoothstep(0.12, 0.88, 0.58 * puffs_a + 0.42 * puffs_b);
 
-    // Wind-aligned convective cloud streets (2.4:1 aspect ratio along wind, macro-warped without aliasing).
-    let street_warp = warp_r * 160.0;
-    let streets_n = smoothstep(0.41, 0.66, photon_cloud_noise(vec2((u_wind + street_warp) * 0.00009, (v_wind + street_warp * 0.35) * 0.00022)).a);
-    let streets_c = clamp(0.42 * puffs + 0.58 * streets_n, 0.0, 1.0);
-    let street_zone = smoothstep(0.36, 0.72, type_meso) * smoothstep(0.15, 0.55, wind + 0.30)
-        * smoothstep(0.22, 0.42, ctype) * (1.0 - smoothstep(0.62, 0.80, ctype));
-    let cumulus_shape = mix(puffs, streets_c, street_zone * 0.78);
+    // Subtle organic wind-drift alignment (never extreme hot-dog stretching).
+    let street_warp = warp_r * 220.0;
+    let streets_n = smoothstep(0.36, 0.70, weather_map_noise(vec2((u_wind + street_warp) * 0.00016, (v_wind + street_warp * 0.45) * 0.00024)).a);
+    let streets_c = clamp(0.76 * puffs + 0.24 * streets_n, 0.0, 1.0);
+    let street_zone = smoothstep(0.45, 0.80, type_meso) * smoothstep(0.25, 0.65, wind)
+        * smoothstep(0.24, 0.44, ctype) * (1.0 - smoothstep(0.60, 0.78, ctype));
+    let cumulus_shape = mix(puffs, streets_c, street_zone * 0.32);
 
-    // Cellular stratocumulus undulatus rolls (broad undulating decks with natural sucker holes).
-    let roll_wave = 0.5 + 0.5 * sin(v_wind * 0.0024 + warp_r * 2.8 + puffs_a * 0.8);
-    let strat_shape = clamp(0.56 * puffs_a + 0.26 * roll_wave + 0.18 * front_b, 0.0, 1.0);
+    // Cellular stratocumulus undulatus decks with organic breaks.
+    let roll_wave = 0.5 + 0.5 * sin(v_wind * 0.0014 + warp_r * 4.2 + puffs_a * 2.6);
+    let strat_shape = clamp(0.66 * puffs + 0.14 * roll_wave + 0.20 * front_b, 0.0, 1.0);
 
     // Broad convective storm cores (wide bases, never narrow pinpricks).
-    let tower_shape = clamp(0.60 * puffs + 0.40 * cell_seed, 0.0, 1.0);
+    let tower_shape = clamp(0.58 * puffs + 0.42 * cell_seed, 0.0, 1.0);
 
-    let w_strat = 1.0 - smoothstep(0.15, 0.35, ctype);
+    let w_strat = 1.0 - smoothstep(0.15, 0.34, ctype);
     let w_tower = smoothstep(0.66, 0.88, ctype);
     let w_cum = clamp(1.0 - w_strat - w_tower, 0.0, 1.0);
 
     let cover_range = cumulus_coverage_range(stratus_g * 0.55);
-    let parcel_cover = mix(cover_range.x, cover_range.y, synoptic);
-    let cover_boost = clamp(parcel_cover + 0.24 * rain + 0.16 * thunder, 0.0, 0.985);
+    let parcel_cover = mix(cover_range.x, cover_range.y, eff_synoptic);
+    let cover_boost = clamp(parcel_cover + 0.28 * rain + 0.20 * thunder, 0.0, 0.985);
     if cover_boost <= 0.001 {
         return vec4(0.0, 0.0, ctype, 0.35);
     }
 
-    let cov_cum = cloud_linear(min(1.0 - cover_boost, 0.999), 1.0, cumulus_shape);
-    var cov_strat = cloud_linear(0.84 - cover_boost * 0.92, 1.0, 1.80 * synoptic * (0.42 + 0.58 * strat_shape));
-    cov_strat = cov_strat * cov_strat * (3.0 - 2.0 * cov_strat);
-    let break_hole = smoothstep(0.75, 0.95, 1.0 - puffs_a) * smoothstep(0.20, 0.82, w_strat + 0.45 * rain);
-    cov_strat = (cov_strat / (cov_strat + 0.82)) * (1.0 - 0.80 * break_hole) * smoothstep(0.0, 0.14, cover_boost);
-    let cov_tower = smoothstep(clamp(0.56 - 0.34 * cover_boost - 0.16 * storm_nucleus, 0.14, 0.64), 0.92, tower_shape)
+    // Crisp full-bodied cumulus cores (0.75..1.00 inside clouds, 0.0 in clear blue sky between them),
+    // spanning the full Sundqvist cycle from near-clear high-pressure skies to broken/overcast decks.
+    let cum_thresh = clamp(0.96 - 0.90 * cover_boost, 0.08, 0.97);
+    let cov_cum = smoothstep(cum_thresh, min(cum_thresh + 0.30, 0.995), cumulus_shape)
+        * smoothstep(0.0, 0.14, cover_boost);
+
+    let strat_field = clamp(0.60 * strat_shape + 0.40 * eff_synoptic, 0.0, 1.0);
+    let strat_thresh = clamp(0.95 - 0.88 * cover_boost, 0.08, 0.97);
+    var cov_strat = smoothstep(strat_thresh, min(strat_thresh + 0.30, 0.995), strat_field)
+        * smoothstep(0.0, 0.14, cover_boost);
+    let break_hole = smoothstep(0.76, 0.96, 1.0 - puffs_a) * smoothstep(0.20, 0.82, w_strat) * (1.0 - 0.55 * storm_front);
+    cov_strat *= (1.0 - 0.75 * break_hole);
+
+    let tower_thresh = clamp(0.88 - 0.76 * cover_boost - 0.16 * storm_nucleus, 0.08, 0.92);
+    let cov_tower = smoothstep(tower_thresh, min(tower_thresh + 0.30, 0.98), tower_shape)
         * smoothstep(0.0, 0.14, cover_boost);
 
     var coverage = clamp(w_strat * cov_strat + w_cum * cov_cum + w_tower * cov_tower, 0.0, 1.0);
-    coverage = clamp(coverage * clamp(cloud_cover / 0.55, 0.0, 1.85), 0.0, 1.0);
+    let cover_gain = clamp(cloud_cover / 0.55, 0.0, 1.85);
+    coverage = clamp((coverage * cover_gain) / (1.0 + max(cover_gain - 1.0, 0.0) * coverage), 0.0, 1.0);
+
+    // Subtle Cumulus Fractus cotton tufts clinging near active cumulus flanks on fair-weather days.
+    let frac_p = CLOUD_ROTATION * coord;
+    let frac_env = smoothstep(0.42, 0.76, puffs_a) * (1.0 - 0.85 * storm_front);
+    let frac_cell = smoothstep(0.44, 0.74, weather_map_noise(frac_p * 0.00042 + vec2(0.17, -0.53)).a);
+    let cov_fractus = smoothstep(0.66, 0.96, frac_cell) * frac_env * smoothstep(0.10, 0.32, cover_boost)
+        * (1.0 - 0.75 * w_strat) * 0.24;
+    if cov_fractus > coverage {
+        let frac_dom = clamp((cov_fractus - coverage) / max(cov_fractus, 1e-4), 0.0, 1.0);
+        ctype = mix(ctype, min(ctype, 0.26), frac_dom * 0.80);
+        coverage = cov_fractus;
+    }
 
     // 4. Precipitation / Liquid-Water Absorption (G channel):
-    //    Reserved for genuine heavy storm / cumulonimbus cores and rain fronts so fair-weather
-    //    humilis, mediocris, and sunny stratocumulus stay bright ivory-white.
-    let conv_precip = smoothstep(0.74, 0.94, ctype) * smoothstep(0.52, 0.88, coverage);
-    let strat_precip = w_strat * smoothstep(0.72, 0.95, coverage) * smoothstep(0.55, 0.92, humidity);
-    let local_precip = clamp(max(conv_precip * 0.85, strat_precip * 0.40) * (0.55 + 0.55 * humidity), 0.0, 1.0);
+    //    Reserved for genuine heavy storm / cumulonimbus cores and rain fronts so sunny
+    //    humilis, mediocris, and sunlit congestus towers stay luminous white with cool blue shadows.
+    let conv_precip = smoothstep(0.82, 0.96, ctype) * smoothstep(0.56, 0.90, coverage);
+    let strat_precip = w_strat * smoothstep(0.76, 0.96, coverage) * smoothstep(0.65, 0.95, humidity) * (0.25 + 0.75 * storm_front);
+    let local_precip = clamp(max(conv_precip * 0.78, strat_precip * 0.35) * (0.45 + 0.55 * humidity), 0.0, 1.0);
     let global_rain_p = clamp(rain * (0.48 + 0.52 * coverage) + thunder * (0.34 + 0.38 * coverage), 0.0, 1.0);
     let precip = clamp(max(local_precip, global_rain_p) * smoothstep(0.20, 0.50, coverage), 0.0, 1.0);
 
@@ -235,17 +266,17 @@ fn cloud_drift(time: f32, layer: u32) -> vec2<f32> {
 }
 
 fn cloud_height_fraction(height: f32, cover: f32, stratus: f32) -> f32 {
-    let stratus_profile = photon_dampen(clamp(2.0 * height, 0.0, 1.0)
-        * cloud_linear(0.0, 0.1, height) * cloud_linear(0.0, 0.6, 1.0 - height));
-    let shaped = mix(cover, clamp(cover * stratus_profile, 0.0, 1.0), stratus);
-    let egg = smoothstep(0.2, 1.0, height) * (0.6 - 0.3 * stratus);
-    return (shaped - egg) * smoothstep(0.0, 0.2, height);
+    let base_ramp = smoothstep(0.0, mix(0.22, 0.12, stratus), height);
+    let top_taper = 1.0 - smoothstep(mix(0.45, 0.35, stratus), 1.0, height);
+    let dome_cut = smoothstep(0.22, 0.98, height) * mix(0.56, 0.28, stratus);
+    let layer_env = mix(1.0, base_ramp * top_taper, stratus * 0.75);
+    return max(0.0, cover * layer_env - dome_cut) * base_ramp * mix(1.0, top_taper, 0.35);
 }
 
 fn cumulus_height_scale(stratus: f32) -> f32 {
     let cover = cumulus_coverage_range(stratus);
-    let dynamic = mix(0.5, 1.0, smoothstep(0.4, 0.6, dot(cover, vec2(0.25, 0.75))));
-    return 0.8 / dynamic;
+    let mean_cov = mix(cover.x, cover.y, 0.70);
+    return mix(1.55, 0.82, smoothstep(0.35, 0.65, mean_cov));
 }
 
 fn projected_cloud_shadow_cached(aux_tex: texture_2d<f32>, wm_meta: vec4<f32>, position: vec3<f32>) -> f32 {
@@ -263,15 +294,15 @@ fn projected_cloud_shadow_cached(aux_tex: texture_2d<f32>, wm_meta: vec4<f32>, p
     if travel <= 0.0 {
         return 1.0;
     }
-    let step_size = travel * 0.5;
+    let step_size = travel * (1.0 / 3.0);
     var optical_depth = 0.0;
-    for (var i = 0u; i < 2u; i += 1u) {
+    for (var i = 0u; i < 3u; i += 1u) {
         let point = world + light * (start + (f32(i) + 0.5) * step_size);
         let w = sample_weather_map(aux_tex, wm_meta, point.xz);
         let dp = nubis_dimensional_profile_weather(point, point.y, w).x;
         optical_depth += max(0.0, dp - 0.085) * step_size * (1.0 + 0.55 * w.g);
     }
-    return mix(1.0, exp(-0.044 * optical_depth), 0.82 * smoothstep(0.05, 0.15, light.y));
+    return mix(1.0, exp(-0.040 * optical_depth), 0.82 * smoothstep(0.05, 0.15, light.y));
 }
 
 fn projected_cloud_shadow(position: vec3<f32>) -> f32 {
@@ -299,15 +330,15 @@ fn projected_cloud_shadow(position: vec3<f32>) -> f32 {
         if travel <= 0.0 {
             return 1.0;
         }
-        let step_size = travel * 0.5;
+        let step_size = travel * (1.0 / 3.0);
         var optical_depth = 0.0;
-        for (var i = 0u; i < 2u; i += 1u) {
+        for (var i = 0u; i < 3u; i += 1u) {
             let point = world + light * (start + (f32(i) + 0.5) * step_size);
             let w = weather_map_synthesize(point.xz);
             let dp = nubis_dimensional_profile_weather(point, point.y, w).x;
             optical_depth += max(0.0, dp - 0.085) * step_size * (1.0 + 0.55 * w.g);
         }
-        return mix(1.0, exp(-0.044 * optical_depth), 0.82 * smoothstep(0.05, 0.15, light.y));
+        return mix(1.0, exp(-0.040 * optical_depth), 0.82 * smoothstep(0.05, 0.15, light.y));
     }
     let height = CLOUD_LAYER_HEIGHT - world.y;
     if height <= 0.0 {
@@ -351,12 +382,11 @@ fn cloud_environment(direction: vec3<f32>, air: vec3<f32>) -> vec3<f32> {
     return mix(cirrus, cloud_color, clouds.coverage * horizon_fade * layer_fade * 0.91);
 }
 
-// Nubis3 secondary/congestus cloud altitudes in meters relative to sea level
-// (CLOUD_BASE = 183.0 and CLOUD_TOP = 423.0 are defined in common.wgsl).
-const MID_CLOUD_BASE: f32 = 465.0;
-const MID_CLOUD_TOP: f32 = 525.0;
-const CONGESTUS_BASE: f32 = 110.0;
-const CONGESTUS_TOP: f32 = 1380.0;
+// High-altitude ice-crystal cirrus & mesospheric noctilucent shells above the
+// unified Nubis3 troposphere (CLOUD_BASE = 168.0 .. CLOUD_TOP = 648.0 in common.wgsl).
+const CIRRUS_BASE: f32 = 740.0;
+const CIRRUS_TOP: f32 = 890.0;
+const NOCTILUCENT_ALT: f32 = 980.0;
 const CLOUD_PLANET_RADIUS: f32 = 637100.0;
 
 // 4-channel 64^3 Alligator + Curly-Alligator 3D noise atlas (528x528 RGBA):
@@ -393,79 +423,206 @@ fn blocky_density(world: vec3<f32>, layer: u32) -> f32 {
         * (1.0 - smoothstep(6.0, 8.0, abs(world.y - altitude)));
 }
 
-// Weather-Map-driven Nubis3 3-gradient dimensional profile (.x) + billow-to-wispy selector (.y).
-// Continuously morphs across 5+ real-world meteorological cloud formations using weather = vec4(R, G, B, A):
-//   R = coverage, G = precipitation, B = cloud type (stratus -> humilis -> mediocris -> congestus -> Cb anvil),
-//   A = base lift (low brooding storm base -> standard convective LCL -> elevated altocumulus/lenticular puffs).
-fn nubis_dimensional_profile_weather(world: vec3<f32>, altitude: f32, weather: vec4<f32>) -> vec2<f32> {
-    let coverage = weather.r;
-    if coverage <= 0.001 {
-        return vec2(0.0, 0.0);
+fn mid_stratus() -> f32 {
+    return smoothstep(0.54, 0.14, cloud_weather().x) * smoothstep(0.75, 0.18, weather_wind());
+}
+
+// Mid-tropospheric cloud fraction for altocumulus undulatus (mackerel sky) & altostratus veils
+// embedded natively inside the unified Nubis3 troposphere (Y = 390..495 m).
+fn mid_coverage(stratus: f32) -> vec2<f32> {
+    let cw = cloud_weather();
+    let rh = clamp(cw.y + max(cloud_cover - 0.55, 0.0) * 0.24 + 0.48 * frame.rain + 0.30 * effective_thunder(), 0.0, 0.99);
+    let excess = clamp((rh - 0.20) / 0.80, 0.0, 1.0);
+    let sundqvist = 1.0 - sqrt(max(1.0 - excess, 0.0));
+    let wind = weather_wind();
+    // Active across normal partly-cloudy & breezy skies while clearing cleanly on dry high-pressure days.
+    let mid_dry_gate = smoothstep(0.22, 0.40, rh);
+    let ac_scale = clamp((0.26 * mid_dry_gate + 0.62 * sundqvist) * smoothstep(0.12, 0.62, wind + 0.14), 0.0, 0.95);
+    let as_scale = clamp((0.22 * mid_dry_gate + 0.68 * sundqvist) * smoothstep(0.15, 0.60, rh * (0.50 + 0.50 * wind)), 0.0, 0.95);
+    let lo = mix(ac_scale * 0.22, as_scale * 0.42, stratus);
+    let hi = mix(ac_scale * 0.92, as_scale * 0.88, stratus);
+    return clamp(vec2(lo, hi) * clamp(cloud_cover / 0.55, 0.0, 1.35), vec2(0.0), vec2(1.0));
+}
+
+// Unified Nubis3 Tropospheric Dimensional Profile (168..648 m, 480 m continuous domain).
+// Returns vec3(dim_profile, detail_type, local_h):
+//   - Continuously morphs across all convective/stratiform regimes via Weather Map (R,G,B,A):
+//       B = 0.00 (Stratus/Stratocumulus): flat layered sheet 168..248 m
+//       B = 0.30 (Cumulus Humilis):       fair-weather cotton puffs 192..285 m
+//       B = 0.55 (Cumulus Mediocris):     bulbous billows & cloud streets 180..350 m
+//       B = 0.78 (Cumulus Congestus):     tall bubbling cauliflower towers 172..495 m
+//       B = 0.95 (Cumulonimbus Incus):    brooding 168 m base -> wide flat-topped anvil 510..635 m
+//   - Natively embeds mid-tropospheric Kelvin-Helmholtz altocumulus undulatus & altostratus
+//     (415..555 m) inside the same volume for single-march evaluation & true 3D inter-altitude shadows.
+fn nubis_dimensional_profile_weather(world: vec3<f32>, altitude: f32, weather: vec4<f32>) -> vec3<f32> {
+    let h_raw = (altitude - CLOUD_BASE) / (CLOUD_TOP - CLOUD_BASE);
+    if h_raw <= 0.0 || h_raw >= 1.0 {
+        return vec3(0.0);
     }
+
+    let coverage = weather.r;
     let precip = weather.g;
     let ctype = weather.b;
     let base_lift = weather.a;
-
-    let h_raw = (altitude - CLOUD_BASE) / (CLOUD_TOP - CLOUD_BASE);
-    if h_raw <= 0.0 || h_raw >= 1.0 {
-        return vec2(0.0, 0.0);
-    }
-
-    // Per-formation vertical bounds inside the 183..423 m (240 m) convective domain:
-    //   B = 0.00 (Stratus/Stratocumulus): flat layered sheet 183..248 m
-    //   B = 0.30 (Cumulus Humilis):       shallow cotton puffs 195..272 m
-    //   B = 0.55 (Cumulus Mediocris):     classic bulbous billows & streets 188..322 m
-    //   B = 0.78 (Cumulus Congestus):     tall bubbling cauliflower towers 184..376 m
-    //   B = 0.95 (Cumulonimbus Incus):    brooding 183 m base -> wide flat-topped anvil 350..414 m
-    // Ceiling altitude depends smoothly on regional Cloud Type (B) — NEVER sharply on per-blob
-    // coverage — so clouds form broad rounded domes and flat-topped anvils with zero pointy spikes.
-    let h_min = mix(0.0, 0.20, base_lift * (1.0 - smoothstep(0.45, 0.78, ctype)) * (1.0 - 0.85 * precip));
-    let low_top = mix(0.27, 0.38, smoothstep(0.0, 0.35, ctype));
-    let high_top = mix(0.56, 0.96, smoothstep(0.50, 0.95, ctype));
-    let h_max = clamp(mix(low_top, high_top, smoothstep(0.26, 0.74, ctype)), h_min + 0.16, 1.0);
-
-    let h = (h_raw - h_min) / (h_max - h_min);
-    if h <= 0.0 || h >= 1.0 {
-        return vec2(0.0, 0.0);
-    }
-
-    let stratus_local = 1.0 - smoothstep(0.08, 0.30, ctype);
-    let anvil_amt = smoothstep(0.78, 0.96, ctype) * smoothstep(0.35, 0.72, coverage);
-    let anvil_band = smoothstep(0.62, 0.82, h) * (1.0 - smoothstep(0.92, 1.0, h));
-
-    // Crisp physical LCL condensation base (14% of 240m ~ 33m instead of 53m mushy fog)
-    // so overhead cumulus bellies have sculpted turbulent undersides instead of flat gray blur.
-    let bottom_grad = smoothstep(0.0, mix(0.14, 0.09, max(stratus_local, precip * 0.65)), h);
-    let top_grad = 1.0 - smoothstep(mix(0.56, 0.44, stratus_local), 1.0, h);
-    let anvil_top = 1.0 - smoothstep(0.84, 1.0, h);
-    let eff_top = mix(top_grad, max(top_grad, anvil_top), anvil_amt * 0.90);
-
-    let stratus_profile = photon_dampen(clamp(2.0 * h, 0.0, 1.0)
-        * cloud_linear(0.0, 0.12, h) * cloud_linear(0.0, 0.55, 1.0 - h));
-    let shaped = mix(coverage, clamp(coverage * stratus_profile, 0.0, 1.0), stratus_local);
-    // Broad rounded vertical profile with outward anvil overhang on Cb crowns.
-    let taper = smoothstep(0.38, 1.0, h) * (0.36 - 0.16 * stratus_local) * (1.0 - 0.88 * anvil_amt * anvil_band);
-    let edge_grad = max(0.0, shaped - taper + 0.24 * anvil_amt * anvil_band) * bottom_grad * eff_top;
-
-    let dome_lift = coverage * bottom_grad * eff_top;
-    let combined = mix(edge_grad, max(edge_grad, dome_lift),
-        0.35 * (1.0 - stratus_local) * smoothstep(0.12, 0.52, coverage));
-    let dim_profile = clamp(combined * (0.94 + 0.08 * precip), 0.0, 0.84);
-    if dim_profile <= 0.0 {
-        return vec2(0.0, 0.0);
-    }
-
     let wind = weather_wind();
-    let base_wisp = 1.0 - smoothstep(0.04, 0.22, h);
-    let outer_wisp = 1.0 - smoothstep(0.04, 0.34, dim_profile);
-    let anvil_wisp = anvil_amt * smoothstep(0.68, 0.94, h);
-    let top_billow = smoothstep(0.22, 0.74, h) * (1.0 - 0.72 * stratus_local) * (1.0 - 0.75 * anvil_wisp);
-    let detail_type = clamp(
-        max(max(base_wisp * 0.85, outer_wisp * (0.65 + 0.35 * wind)), max(stratus_local * 0.82, anvil_wisp * 0.88))
-        - 0.38 * top_billow + 0.16 * wind * smoothstep(0.65, 1.0, h),
-        0.0, 1.0,
-    );
-    return vec2(dim_profile, detail_type);
+
+    var conv_dp = 0.0;
+    var conv_detail = 0.5;
+    var conv_h = h_raw;
+
+    if coverage > 0.001 {
+        let stratus_local = 1.0 - smoothstep(0.05, 0.22, ctype);
+        let drift_xz = world.xz + cloud_drift(frame.time, 0u);
+        // Broad smooth convective turret domes (~300 m & ~190 m wavelength using low-freq .r/.a,
+        // NEVER high-freq .g -> broad rounded cauliflower heads with zero vertical needle spikes!).
+        let tn_a = smoothstep(0.32, 0.68, weather_map_noise(drift_xz * 0.00048 + vec2(0.19, -0.41)).r);
+        let tn_b = smoothstep(0.40, 0.66, weather_map_noise((CLOUD_ROTATION * drift_xz) * 0.00062 + vec2(-0.33, 0.27)).a);
+        let turret_n = clamp(0.56 * tn_a + 0.44 * tn_b, 0.0, 1.0);
+
+        // Organic slightly undulating condensation base (no ruler-flat knife cut).
+        let base_undul = (1.0 - coverage) * 0.024 + (0.5 - turret_n) * 0.018;
+        let h_min = clamp(
+            mix(0.0, 0.11, base_lift * (1.0 - smoothstep(0.45, 0.78, ctype)) * (1.0 - 0.85 * precip))
+            + base_undul * (1.0 - 0.65 * stratus_local),
+            0.0, 0.18,
+        );
+
+        // Natural photographic cloud proportions inside the 480 m troposphere (Y = 168..648):
+        //   Stratus (B=0.0):       ~95-125 m thick layered deck
+        //   Cumulus Humilis (0.3): ~135-185 m tall plump fair-weather cumulus
+        //   Cumulus Mediocris(0.5):~195-260 m tall billowing afternoon cumulus
+        //   Congestus (0.78):      ~290-365 m tall multi-turret towers
+        //   Cumulonimbus (0.95):   ~400-465 m tall storm supercells with spreading anvil
+        let regime_lo = mix(0.21, 0.38, smoothstep(0.0, 0.35, ctype));
+        let regime_mid = mix(0.45, 0.74, smoothstep(0.42, 0.80, ctype));
+        let regime_hi = mix(regime_mid, 0.97, smoothstep(0.78, 0.96, ctype));
+        let regime_top = clamp(mix(regime_lo, regime_hi, smoothstep(0.28, 0.70, ctype)), h_min + 0.16, 1.0);
+
+        // Steep-walled, flat-based, multi-turret cumulus column (never a 45-deg triangular volcano):
+        let skirt_roll = smoothstep(0.0, 0.22, coverage);
+        let dome_energy = clamp((0.52 + 0.48 * skirt_roll) * (0.60 + 0.48 * turret_n), 0.34, 1.0);
+        let eff_height = mix(dome_energy, 0.78 + 0.22 * coverage, stratus_local);
+        let h_max = clamp(h_min + max(regime_top - h_min, 0.14) * eff_height, h_min + 0.12, 1.0);
+
+        let h = (h_raw - h_min) / (h_max - h_min);
+        if h > 0.0 && h < 1.0 {
+            let anvil_amt = smoothstep(0.74, 0.96, ctype) * smoothstep(0.38, 0.76, coverage);
+
+            // Power-law anvil spreading (Nubis 2017/2022 & RDR2): raising coverage^p (p < 1) near
+            // the tropopause flares storm tops organically outward while staying 0 outside storms.
+            let anvil_spread = anvil_amt * smoothstep(0.54, 0.88, h);
+            let eff_cov = pow(clamp(coverage, 0.0, 1.0), mix(1.0, 0.36, anvil_spread));
+
+            // Crisp physical LCL condensation base + steep rounded convective column + bumpy top.
+            let bottom_grad = smoothstep(0.0, mix(0.11, 0.08, max(stratus_local, precip * 0.65)), h);
+            let top_grad = 1.0 - smoothstep(mix(0.56, 0.40, stratus_local), 1.0, h);
+            let anvil_top = 1.0 - smoothstep(0.84, 1.0, h);
+            let eff_top = mix(top_grad, max(top_grad, anvil_top), anvil_amt * 0.90);
+
+            let stratus_profile = ease_out(clamp(2.0 * h, 0.0, 1.0)
+                * cloud_linear(0.0, 0.12, h) * cloud_linear(0.0, 0.55, 1.0 - h));
+            let belly = 1.0 + 0.14 * sin(h * PI) * (1.0 - stratus_local);
+            let shaped = mix(eff_cov * belly * (0.86 + 0.20 * turret_n), clamp(eff_cov * stratus_profile, 0.0, 1.0), stratus_local);
+            let taper = smoothstep(0.52, 1.0, h) * mix(0.24, 0.14, stratus_local) * (1.0 - 0.85 * anvil_spread);
+
+            // True 3D storm SDF modifiers (Nubis3 / Stormscapes, gated strictly to severe Cb cells):
+            //  - Hanging 3D mammatus pouches bulging downward beneath spreading anvil shelves
+            //  - Central overshooting convective turret punching softly above the flat anvil cap
+            var storm_3d = 0.0;
+            if anvil_amt > 0.04 {
+                if h > 0.42 && h < 0.78 {
+                    let mam_band = smoothstep(0.42, 0.56, h) * (1.0 - smoothstep(0.66, 0.78, h));
+                    let mam_p = drift_xz * 0.0024;
+                    let pouch_a = weather_map_noise(mam_p).a;
+                    let pouch_b = weather_map_noise(CLOUD_ROTATION * mam_p * 1.45 + vec2(0.37, -0.29)).r;
+                    let pouch_lobe = smoothstep(0.36, 0.84, 0.60 * pouch_a + 0.40 * pouch_b);
+                    storm_3d += 0.16 * anvil_amt * mam_band * (pouch_lobe * pouch_lobe);
+                }
+                if h > 0.78 && coverage > 0.58 {
+                    let core_over = smoothstep(0.58, 0.88, coverage);
+                    let over_dome = smoothstep(0.78, 0.90, h) * (1.0 - smoothstep(0.94, 1.0, h));
+                    storm_3d += 0.15 * anvil_amt * core_over * over_dome;
+                }
+            }
+
+            let edge_grad = max(0.0, shaped - taper + storm_3d) * bottom_grad * eff_top;
+            conv_dp = clamp(edge_grad * (1.08 + 0.08 * precip), 0.0, 0.90);
+
+            if conv_dp > 0.0 {
+                // Keep cumulus & congestus flanks and crowns strongly billowy (low conv_detail = crisp
+                // 3D Worley cauliflower lobes), reserving wispy curl noise for bases, stratus & anvils.
+                let base_wisp = 1.0 - smoothstep(0.03, 0.16, h);
+                let anvil_wisp = anvil_amt * smoothstep(0.70, 0.95, h);
+                let top_billow = smoothstep(0.14, 0.86, h) * (1.0 - 0.82 * stratus_local) * (1.0 - 0.78 * anvil_wisp);
+                conv_detail = clamp(
+                    max(base_wisp * 0.58, max(stratus_local * 0.78, anvil_wisp * 0.88))
+                    - 0.42 * top_billow + 0.10 * wind * smoothstep(0.76, 1.0, h),
+                    0.0, 1.0,
+                );
+                conv_h = h;
+            }
+        }
+    }
+
+    // Mid-tropospheric Kelvin-Helmholtz altocumulus undulatus & altostratus (Y = 425..495 m).
+    // Soft, silky-translucent mackerel-sky wavelet bands with a 68 m vertical bell envelope
+    // (enough raymarch steps for zero stippling) suppressed under heavy rain/thunderstorms.
+    var mid_dp = 0.0;
+    var mid_detail = 0.86;
+    var mid_h = 0.5;
+    let storm_suppress = 1.0 - smoothstep(0.20, 0.65, max(frame.rain, effective_thunder()));
+    if altitude > 425.0 && altitude < 495.0 && storm_suppress > 0.01 && conv_dp < 0.28 {
+        let mid_s = mid_stratus();
+        let mcov = mid_coverage(mid_s);
+        if mcov.y > 0.001 {
+            let span = mix(54.0, 68.0, smoothstep(0.20, 0.80, mcov.y));
+            let mh = (altitude - 425.0) / span;
+            if mh > 0.0 && mh < 1.0 {
+                let p = world.xz + cloud_drift(frame.time, 2u);
+                // Use smooth low-frequency .ra (NEVER high-freq .g!) so domain warp stays bijective
+                // and never folds over into pinched vertical sine-wave splinters.
+                let warp = (weather_map_noise(p * 0.000038 + vec2(-0.27, 0.41)).ra - vec2(0.5)) * 520.0;
+                let pw = p + warp;
+                let macro_n = smoothstep(0.34, 0.66, weather_map_noise(pw * 0.000046 + vec2(0.17, -0.23)).r);
+                let ribbon_n = smoothstep(0.38, 0.66, weather_map_noise((CLOUD_ROTATION * pw) * 0.000085 + vec2(-0.19, 0.37)).a);
+                // Sweeping organic mackerel-sky swaths (~25-40% of sky, leaving clear blue corridors).
+                let patch_mask = smoothstep(0.46, 0.84, 0.62 * macro_n + 0.38 * ribbon_n);
+                if patch_mask > 0.005 || mid_s > 0.25 {
+                    // Silky clustered mackerel-sky cloudlet ribbons (~55-95 m soft feathered wavelets).
+                    let cell_g = smoothstep(0.24, 0.64, weather_map_noise((CLOUD_ROTATION * pw) * 0.00074 + vec2(0.41, 0.19)).g);
+                    let cell_a = smoothstep(0.39, 0.66, weather_map_noise(pw * 0.00108 + vec2(-0.33, 0.51)).a);
+                    let wind_dir = normalize(cloud_drift(1.0, 2u) + vec2(0.001, 0.0));
+                    let cross_w = dot(pw, vec2(-wind_dir.y, wind_dir.x));
+                    let along_w = dot(pw, wind_dir);
+                    let undulatus = 0.5 + 0.5 * sin(cross_w * 0.022 + sin(along_w * 0.0048) * 2.4 + macro_n * 2.2);
+
+                    let local_cov = mix(mcov.x, mcov.y, patch_mask);
+                    let mid_gate = smoothstep(0.02, 0.22, local_cov);
+                    let ac_field = clamp(0.44 * cell_g + 0.32 * cell_a + 0.24 * undulatus, 0.0, 1.0);
+                    let ac_lo = clamp(0.86 - local_cov * 0.68, 0.28, 0.88);
+                    let ac_cov = smoothstep(ac_lo, min(ac_lo + 0.30, 0.99), ac_field) * patch_mask * mid_gate;
+                    let as_lo = clamp(0.88 - local_cov * 0.72, 0.26, 0.90);
+                    let as_cov = smoothstep(as_lo, min(as_lo + 0.30, 0.99), 0.60 * macro_n + 0.40 * cell_g)
+                        * (0.55 + 0.45 * cell_a) * mid_gate;
+                    let bell = sin(mh * PI);
+                    let v_env = bell * sqrt(bell);
+                    mid_dp = clamp(mix(ac_cov, as_cov, mid_s) * v_env * 0.44 * storm_suppress, 0.0, 0.44);
+                    mid_detail = mix(0.84, 0.95, mid_s);
+                    mid_h = mh;
+                }
+            }
+        }
+    }
+
+    if mid_dp <= 0.001 {
+        return vec3(conv_dp, conv_detail, conv_h);
+    }
+    if conv_dp <= 0.001 {
+        return vec3(mid_dp, mid_detail, mid_h);
+    }
+    let total_dp = clamp(max(conv_dp, mid_dp) + 0.12 * min(conv_dp, mid_dp), 0.0, 0.86);
+    let mw = mid_dp / max(conv_dp + mid_dp, 1e-4);
+    return vec3(total_dp, mix(conv_detail, mid_detail, mw), mix(conv_h, mid_h, mw));
 }
 
 fn cloud_sphere(ray: vec3<f32>, altitude: f32) -> vec2<f32> {

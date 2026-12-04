@@ -28,23 +28,28 @@ fn decode_cloud_rgb(enc: vec3<f32>) -> vec3<f32> {
     return (CLOUD_HDR_KNEE * e2) / max(vec3(1.0) - e2, vec3(0.006));
 }
 
-fn pack_screen_cloud_u32(v: vec4<f32>, is_native: bool) -> vec4<u32> {
+fn pack_screen_cloud_u32(v: vec4<f32>, is_native: bool, is_open_sky: bool) -> vec4<u32> {
     let base = pack4x8unorm(clamp(v, vec4(0.0), vec4(1.0)));
-    let tagged = select(base & 0xFEFFFFFFu, base | 0x01000000u, is_native);
+    // Guarantee alpha byte >= 4 (0.0157 > 0.01 valid sentinel) before tagging the 2 LSBs:
+    //   bit 24 = is_native   (1 = native raymarched, 0 = bilinear disocclusion fill)
+    //   bit 25 = is_open_sky (1 = open sky depth <= 0, 0 = terrain-clipped depth > 0)
+    let a_byte = max((base >> 24u) & 0xFCu, 4u);
+    let flags = select(0u, 1u, is_native) | select(0u, 2u, is_open_sky);
+    let tagged = (base & 0x00FFFFFFu) | ((a_byte | flags) << 24u);
     return vec4<u32>(tagged, 0u, 0u, 0u);
 }
 
-fn pack_screen_cloud(c: vec4<f32>, is_native: bool) -> vec4<u32> {
-    return pack_screen_cloud_u32(vec4(encode_cloud_rgb(c.rgb), 0.02 + 0.98 * clamp(c.a, 0.0, 1.0)), is_native);
+fn pack_screen_cloud(c: vec4<f32>, is_native: bool, is_open_sky: bool) -> vec4<u32> {
+    return pack_screen_cloud_u32(vec4(encode_cloud_rgb(c.rgb), 0.02 + 0.98 * clamp(c.a, 0.0, 1.0)), is_native, is_open_sky);
 }
 
-fn pack_screen_cloud_dithered(c: vec4<f32>, dither: f32, is_native: bool) -> vec4<u32> {
+fn pack_screen_cloud_dithered(c: vec4<f32>, dither: f32, is_native: bool, is_open_sky: bool) -> vec4<u32> {
     let enc_rgb = encode_cloud_rgb(c.rgb);
     let d_lsb = (dither - 0.5) * (0.9 / 255.0);
     let rgb_out = select(vec3(0.0), clamp(enc_rgb + vec3(d_lsb), vec3(0.0), vec3(1.0)), enc_rgb > vec3(1e-4));
     let enc_a = 0.02 + 0.98 * clamp(c.a, 0.0, 1.0);
     let a_out = select(enc_a, clamp(enc_a + d_lsb, 0.02, 1.0), c.a > 0.001 && c.a < 0.999);
-    return pack_screen_cloud_u32(vec4(rgb_out, a_out), is_native);
+    return pack_screen_cloud_u32(vec4(rgb_out, a_out), is_native, is_open_sky);
 }
 
 fn unpack_screen_cloud_raw(raw: vec4<f32>) -> vec4<f32> {
@@ -63,12 +68,16 @@ fn is_cloud_native_u32(raw_u32: u32) -> bool {
     return ((raw_u32 >> 24u) & 1u) != 0u;
 }
 
+fn is_cloud_open_sky_u32(raw_u32: u32) -> bool {
+    return ((raw_u32 >> 25u) & 1u) != 0u;
+}
+
 // Real opacity-weighted cloud hit depth + layer + convergence age packed into the unused
 // right quadrant [size.x..2*size.x, 0..size.y) of cloud_screen_history in default 0.5x mode:
 //   bits [0..15]  = hit distance in 0.25 m steps (0..16,383.75 m)
 //   bits [16..19] = cloud layer (0..15)
 //   bits [20..27] = temporal convergence age (0 = bilinear disocclusion fill, 1..16 = native hits)
-fn load_prev_cloud_meta(px: vec2<i32>, size: vec2<i32>, use_full: bool) -> vec3<f32> {
+fn load_prev_cloud_meta(px: vec2<i32>, size: vec2<i32>, use_full: bool, want_open_sky: bool) -> vec3<f32> {
     if !use_full {
         let clamped = clamp(px, vec2(0), size - 1);
         let raw = textureLoad(cloud_screen_history_previous, clamped + vec2(size.x, 0), 0).x;
@@ -79,13 +88,14 @@ fn load_prev_cloud_meta(px: vec2<i32>, size: vec2<i32>, use_full: bool) -> vec3<
     }
     let stride = cloud_trace_stride(size);
     let tile = px / stride;
+    let min_tag = select(0.25, 0.75, want_open_sky);
     if tile.x < CLOUD_TRACE_MAX_W && tile.y < CLOUD_TRACE_MAX_H {
-        let m = textureLoad(cloud_aux, CLOUD_TRACE_META_ORIGIN + tile, 0);
-        if m.w > 0.5 {
+        let m = textureLoad(cloud_aux_previous, CLOUD_TRACE_META_ORIGIN + tile, 0);
+        if m.w > min_tag {
             return vec3(m.xy, 4.0);
         }
     }
-    return vec3(0.0, 0.0, 4.0);
+    return vec3(0.0, 0.0, 0.0);
 }
 
 fn store_cloud_meta(px: vec2<i32>, size: vec2<i32>, dist: f32, layer: f32, age: f32, use_full: bool) {
@@ -109,9 +119,10 @@ struct DisoccFill {
 }
 
 fn sample_dense_trace_bilinear(pixel: vec2<i32>, size: vec2<i32>, stride: i32,
-    bayer_off: vec2<i32>) -> DisoccFill {
+    bayer_off: vec2<i32>, want_open_sky: bool) -> DisoccFill {
     let tile_grid = min((size + vec2(stride - 1)) / stride, vec2(CLOUD_TRACE_MAX_W, CLOUD_TRACE_MAX_H));
     let max_tile = tile_grid - 1;
+    let min_tag = select(0.25, 0.75, want_open_sky);
     // Center each tile at its exact traced pixel coordinate (tile * stride + bayer_off).
     let pos = (vec2<f32>(pixel) - vec2<f32>(bayer_off)) / f32(stride);
     let base = vec2<i32>(floor(pos));
@@ -126,7 +137,7 @@ fn sample_dense_trace_bilinear(pixel: vec2<i32>, size: vec2<i32>, stride: i32,
         let off = vec2<i32>(i32(tap & 1u), i32(tap >> 1u));
         let t_px = clamp(base + off, vec2(0), max_tile);
         let m = textureLoad(cloud_aux, CLOUD_TRACE_META_ORIGIN + t_px, 0);
-        if m.w > 0.5 {
+        if m.w > min_tag {
             let axis = select(1.0 - f, f, off == vec2(1));
             let w = axis.x * axis.y;
             let c = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + t_px, 0);
@@ -208,7 +219,7 @@ fn compute(input: ComputeInput) {
 
     let active_clouds = frame.dimension == 0 && frame.eye_in < 2u && volumetric_clouds && cloud_cover > 0.0;
     if !active_clouds {
-        textureStore(cloud_screen_history, pixel, pack_screen_cloud(vec4(0.0, 0.0, 0.0, 1.0), true));
+        textureStore(cloud_screen_history, pixel, pack_screen_cloud(vec4(0.0, 0.0, 0.0, 1.0), true, true));
         store_cloud_meta(pixel, size, 0.0, 0.0, 0.0, use_full);
         return;
     }
@@ -245,6 +256,7 @@ fn compute(input: ComputeInput) {
     let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let ray = sky_world_ray(ndc);
 
+    let is_open_sky = depth <= 0.0;
     var max_dist = 12000.0;
     var terrain_in_cloud = false;
     if depth > 0.0 {
@@ -261,7 +273,7 @@ fn compute(input: ComputeInput) {
     }
 
     if !above_clouds && ray.y < -0.075 {
-        textureStore(cloud_screen_history, pixel, pack_screen_cloud(vec4(0.0, 0.0, 0.0, 1.0), true));
+        textureStore(cloud_screen_history, pixel, pack_screen_cloud(vec4(0.0, 0.0, 0.0, 1.0), true, is_open_sky));
         store_cloud_meta(pixel, size, 0.0, 0.0, 0.0, use_full);
         return;
     }
@@ -277,7 +289,7 @@ fn compute(input: ComputeInput) {
                 return;
             }
             terrain_in_cloud = max_dist < shell.y - 2.0;
-        } else if eye_y + max(ray.y, 0.0) * max_dist < MID_CLOUD_BASE - 1.0 && eye_y < MID_CLOUD_BASE {
+        } else if eye_y + max(ray.y, 0.0) * max_dist < CIRRUS_BASE - 1.0 && eye_y < CIRRUS_BASE {
             textureStore(cloud_screen_history, pixel, vec4<u32>(0u));
             return;
         }
@@ -309,7 +321,7 @@ fn compute(input: ComputeInput) {
         let eff_start = select(shell.x, shell_full.w, use_far_entry);
         fallback_d = max(eff_start + min((shell.y - eff_start) * 0.30, 160.0), 18.0);
     } else {
-        let hi_shell = cloud_shell(ray, 12000.0, vec2(588.0, 738.0));
+        let hi_shell = cloud_shell(ray, 12000.0, vec2(CIRRUS_BASE, CIRRUS_TOP));
         if hi_shell.y > hi_shell.x {
             fallback_d = 0.5 * (hi_shell.x + hi_shell.y);
             fallback_kind = 3u;
@@ -342,7 +354,7 @@ fn compute(input: ComputeInput) {
                 let rot_uv = 0.5 + (rot_clip.xy / rot_clip.w) * vec2(0.5, -0.5);
                 if all(rot_uv >= vec2(0.0)) && all(rot_uv <= vec2(1.0)) {
                     let seed_px = clamp(vec2<i32>(rot_uv * res), vec2(0), size - 1);
-                    let prev_m = load_prev_cloud_meta(seed_px, size, use_full);
+                    let prev_m = load_prev_cloud_meta(seed_px, size, use_full, is_open_sky);
                     if prev_m.x > 1.0 {
                         d_hit = max(prev_m.x, 18.0);
                         kind = u32(round(prev_m.y));
@@ -384,7 +396,7 @@ fn compute(input: ComputeInput) {
     // skips 2x2 neighborhood loads & Catmull-Rom completely when the pixel hasn't moved.
     if !is_traced && !disoccluded && !refresh_bilinear && motion_px < 0.06 {
         let prev_u32 = load_prev_screen_cloud_u32(pixel);
-        if (prev_u32 >> 24u) >= 3u {
+        if (prev_u32 >> 24u) >= 4u && is_cloud_open_sky_u32(prev_u32) == is_open_sky {
             let prev_native = is_cloud_native_u32(prev_u32);
             if prev_native {
                 textureStore(cloud_screen_history, pixel, vec4<u32>(prev_u32, 0u, 0u, 0u));
@@ -395,13 +407,12 @@ fn compute(input: ComputeInput) {
                 return;
             }
             // Pixel is still an unconverged disocclusion fill (is_native == false):
-            // gently refine from each new Bayer phase's 480x270 trace while keeping
-            // is_native = false so its own native trace snaps cleanly on arrival.
-            let fill = sample_dense_trace_bilinear(pixel, size, stride, bayer_off);
+            // converge briskly toward each new Bayer phase's Pass 1 trace until native trace lands.
+            let fill = sample_dense_trace_bilinear(pixel, size, stride, bayer_off, is_open_sky);
             if fill.valid {
                 let prev_lin = unpack_screen_cloud_raw(unpack4x8unorm(prev_u32));
-                let refined = mix(prev_lin, fill.color, 0.22);
-                textureStore(cloud_screen_history, pixel, pack_screen_cloud(refined, false));
+                let refined = mix(prev_lin, fill.color, 0.55);
+                textureStore(cloud_screen_history, pixel, pack_screen_cloud(refined, false, is_open_sky));
                 store_cloud_meta(pixel, size, fill.dist, fill.layer, 0.0, use_full);
                 return;
             }
@@ -429,7 +440,11 @@ fn compute(input: ComputeInput) {
         let c10 = unpack4x8unorm(u10);
         let c01 = unpack4x8unorm(u01);
         let c11 = unpack4x8unorm(u11);
-        if c00.a < 0.01 || c10.a < 0.01 || c01.a < 0.01 || c11.a < 0.01 {
+        let sky_mismatch = (is_cloud_open_sky_u32(u00) != is_open_sky)
+            || (is_cloud_open_sky_u32(u10) != is_open_sky)
+            || (is_cloud_open_sky_u32(u01) != is_open_sky)
+            || (is_cloud_open_sky_u32(u11) != is_open_sky);
+        if c00.a < 0.01 || c10.a < 0.01 || c01.a < 0.01 || c11.a < 0.01 || sky_mismatch {
             disoccluded = true;
         } else {
             let raw_min = min(min(c00, c10), min(c01, c11));
@@ -444,9 +459,9 @@ fn compute(input: ComputeInput) {
             history_native = is_cloud_native_u32(nearest_u32);
 
             if !use_full {
-                history_meta = load_prev_cloud_meta(nearest_px, size, use_full);
+                history_meta = load_prev_cloud_meta(nearest_px, size, use_full, is_open_sky);
             } else {
-                history_meta = vec3(d_hit, f32(kind), select(0.0, 8.0, history_native));
+                history_meta = vec3(d_hit, f32(kind), select(0.0, 4.0, history_native));
             }
             if !history_native {
                 history_meta.z = 0.0;
@@ -464,30 +479,31 @@ fn compute(input: ComputeInput) {
         }
     }
 
-    // Non-traced moving / disoccluded pixels: crisp 480x270 screen-space trace fill with
-    // bit 24 = 0 (age = 0), gently refining until their native Bayer hit arrives.
+    // Non-traced moving / disoccluded pixels: preserve crisp Catmull-Rom reprojected history
+    // on converged pixels so clouds stay full-resolution during motion, while disoccluded
+    // pixels cleanly fill from THIS frame's sky/terrain-matched Pass 1 trace.
     if !is_traced {
         if disoccluded || refresh_bilinear {
-            let fill = sample_dense_trace_bilinear(pixel, size, stride, bayer_off);
+            let fill = sample_dense_trace_bilinear(pixel, size, stride, bayer_off, is_open_sky);
             if fill.valid {
-                textureStore(cloud_screen_history, pixel, pack_screen_cloud(fill.color, false));
+                textureStore(cloud_screen_history, pixel, pack_screen_cloud(fill.color, false, is_open_sky));
                 store_cloud_meta(pixel, size, fill.dist, fill.layer, 0.0, use_full);
             } else {
                 let pano = pano_cloud_fallback(ray);
-                textureStore(cloud_screen_history, pixel, pack_screen_cloud(pano, false));
+                textureStore(cloud_screen_history, pixel, pack_screen_cloud(pano, false, is_open_sky));
                 store_cloud_meta(pixel, size, select(0.0, fallback_d, pano.a < 0.995), f32(fallback_kind), 0.0, use_full);
             }
         } else {
             if !history_native {
-                let fill = sample_dense_trace_bilinear(pixel, size, stride, bayer_off);
+                let fill = sample_dense_trace_bilinear(pixel, size, stride, bayer_off, is_open_sky);
                 if fill.valid {
-                    let blended = mix(history, fill.color, 0.25);
-                    textureStore(cloud_screen_history, pixel, pack_screen_cloud(blended, false));
+                    let blended = mix(history, fill.color, 0.35);
+                    textureStore(cloud_screen_history, pixel, pack_screen_cloud(blended, false, is_open_sky));
                     store_cloud_meta(pixel, size, fill.dist, fill.layer, 0.0, use_full);
                     return;
                 }
             }
-            textureStore(cloud_screen_history, pixel, pack_screen_cloud_u32(history_raw, history_native));
+            textureStore(cloud_screen_history, pixel, pack_screen_cloud_u32(history_raw, history_native, is_open_sky));
             store_cloud_meta(pixel, size, history_meta.x, history_meta.y, history_meta.z, use_full);
         }
         return;
@@ -504,7 +520,7 @@ fn compute(input: ComputeInput) {
     var got_cached = false;
     if tile.x < CLOUD_TRACE_MAX_W && tile.y < CLOUD_TRACE_MAX_H {
         let t_meta = textureLoad(cloud_aux, CLOUD_TRACE_META_ORIGIN + tile, 0);
-        if t_meta.w > 0.5 {
+        if t_meta.w > 0.25 {
             fresh = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + tile, 0);
             fresh_dist = t_meta.x;
             fresh_layer = t_meta.y;
@@ -513,7 +529,7 @@ fn compute(input: ComputeInput) {
         }
     }
     if !got_cached {
-        let fill = sample_dense_trace_bilinear(pixel, size, stride, bayer_off);
+        let fill = sample_dense_trace_bilinear(pixel, size, stride, bayer_off, is_open_sky);
         if fill.valid {
             fresh = fill.color;
             fresh_dist = fill.dist;
@@ -526,69 +542,93 @@ fn compute(input: ComputeInput) {
         }
     }
 
+    let parallax_amt = clamp(parallax_px * 0.35, 0.0, 1.0);
+    let pan_amt = smoothstep(0.8, 22.0, motion_half);
+
     // First native hit on a newly disoccluded pixel (or bit-24 == 0 bilinear fill):
-    // when `!disoccluded` and transmittance agrees with the crisp 480x270 bilinear fill,
-    // blend 30% of that 4-tap average with `fresh` to cut 1-sample STBN stipple in half
-    // on shaded cloud undersides while still snapping cleanly to native resolution!
+    // when stationary/slow and transmittance agrees with the bilinear fill, blend a gentle
+    // fraction to calm 1-sample STBN grain; during fast pans snap straight to fresh native trace.
     let prev_age = history_meta.z;
     if disoccluded || !cloud_history {
-        textureStore(cloud_screen_history, pixel, pack_screen_cloud_dithered(fresh, dither, true));
+        textureStore(cloud_screen_history, pixel, pack_screen_cloud_dithered(fresh, dither, true, is_open_sky));
         store_cloud_meta(pixel, size, fresh_dist, fresh_layer, 1.0, use_full);
         return;
     }
     if !history_native || prev_age < 0.5 {
         let agree = 1.0 - smoothstep(0.14, 0.30, abs(fresh.a - history.a));
-        let seeded = max(mix(fresh, history, 0.32 * agree), vec4(0.0));
-        textureStore(cloud_screen_history, pixel, pack_screen_cloud_dithered(seeded, dither, true));
+        let seed_w = 0.30 * agree * (1.0 - 0.80 * max(pan_amt, parallax_amt));
+        let seeded = max(mix(fresh, history, seed_w), vec4(0.0));
+        textureStore(cloud_screen_history, pixel, pack_screen_cloud_dithered(seeded, dither, true, is_open_sky));
         store_cloud_meta(pixel, size, fresh_dist, fresh_layer, 1.0, use_full);
         return;
     }
 
-    // Conservative current-frame transmittance-only envelope check:
-    // never triggers on dark-cloud luminance noise (zero 4x4 stipple on shaded bellies!),
-    // only rejects genuine clear-sky <-> solid-cloud contradictions across the entire neighborhood.
-    let tc_l = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + clamp(tile + vec2(-1, 0), vec2(0), max_tile), 0).a;
-    let tc_r = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + clamp(tile + vec2(1, 0), vec2(0), max_tile), 0).a;
-    let tc_d = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + clamp(tile + vec2(0, -1), vec2(0), max_tile), 0).a;
-    let tc_u = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + clamp(tile + vec2(0, 1), vec2(0), max_tile), 0).a;
-    let cur_a_min = min(fresh.a, min(min(tc_l, tc_r), min(tc_d, tc_u)));
-    let cur_a_max = max(fresh.a, max(max(tc_l, tc_r), max(tc_d, tc_u)));
+    // Sky/terrain-matched current-frame Pass 1 transmittance envelope check:
+    // rejects genuine clear-sky <-> solid-cloud contradictions immediately.
+    let min_tag = select(0.25, 0.75, is_open_sky);
+    var cur_a_min = fresh.a;
+    var cur_a_max = fresh.a;
+    let t_l = clamp(tile + vec2(-1, 0), vec2(0), max_tile);
+    let t_r = clamp(tile + vec2(1, 0), vec2(0), max_tile);
+    let t_d = clamp(tile + vec2(0, -1), vec2(0), max_tile);
+    let t_u = clamp(tile + vec2(0, 1), vec2(0), max_tile);
+    if textureLoad(cloud_aux, CLOUD_TRACE_META_ORIGIN + t_l, 0).w > min_tag {
+        let a = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + t_l, 0).a;
+        cur_a_min = min(cur_a_min, a); cur_a_max = max(cur_a_max, a);
+    }
+    if textureLoad(cloud_aux, CLOUD_TRACE_META_ORIGIN + t_r, 0).w > min_tag {
+        let a = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + t_r, 0).a;
+        cur_a_min = min(cur_a_min, a); cur_a_max = max(cur_a_max, a);
+    }
+    if textureLoad(cloud_aux, CLOUD_TRACE_META_ORIGIN + t_d, 0).w > min_tag {
+        let a = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + t_d, 0).a;
+        cur_a_min = min(cur_a_min, a); cur_a_max = max(cur_a_max, a);
+    }
+    if textureLoad(cloud_aux, CLOUD_TRACE_META_ORIGIN + t_u, 0).w > min_tag {
+        let a = textureLoad(cloud_aux, CLOUD_TRACE_COLOR_ORIGIN + t_u, 0).a;
+        cur_a_min = min(cur_a_min, a); cur_a_max = max(cur_a_max, a);
+    }
     let a_out = max(cur_a_min - history.a, history.a - cur_a_max);
-    let stale_reject = smoothstep(0.38, 0.68, a_out);
+    let stale_reject = smoothstep(0.32, 0.58, a_out);
 
     // Motion-compensated 3x3 cross/box HRAA soft min/max clamping + coupled scalar ray-clipping:
-    // sample the cross around the REPROJECTED coordinate so rapid camera pans always clamp
-    // against the true matching cloud neighborhood.
+    // sample the cross around the REPROJECTED coordinate (sky/terrain matched) so rapid camera
+    // pans clamp tightly against the true matching cloud neighborhood.
     let reproj_px = clamp(vec2<i32>(prev_uv * res), vec2(0), size - 1);
-    let n_l = load_prev_screen_cloud(clamp(reproj_px + vec2(-1, 0), vec2(0), size - 1));
-    let n_r = load_prev_screen_cloud(clamp(reproj_px + vec2(1, 0), vec2(0), size - 1));
-    let n_d = load_prev_screen_cloud(clamp(reproj_px + vec2(0, -1), vec2(0), size - 1));
-    let n_u = load_prev_screen_cloud(clamp(reproj_px + vec2(0, 1), vec2(0), size - 1));
-    let s_l = select(fresh, unpack_screen_cloud_raw(n_l), n_l.a >= 0.01);
-    let s_r = select(fresh, unpack_screen_cloud_raw(n_r), n_r.a >= 0.01);
-    let s_d = select(fresh, unpack_screen_cloud_raw(n_d), n_d.a >= 0.01);
-    let s_u = select(fresh, unpack_screen_cloud_raw(n_u), n_u.a >= 0.01);
+    let ul = load_prev_screen_cloud_u32(clamp(reproj_px + vec2(-1, 0), vec2(0), size - 1));
+    let ur = load_prev_screen_cloud_u32(clamp(reproj_px + vec2(1, 0), vec2(0), size - 1));
+    let ud = load_prev_screen_cloud_u32(clamp(reproj_px + vec2(0, -1), vec2(0), size - 1));
+    let uu = load_prev_screen_cloud_u32(clamp(reproj_px + vec2(0, 1), vec2(0), size - 1));
+    let n_l = unpack4x8unorm(ul);
+    let n_r = unpack4x8unorm(ur);
+    let n_d = unpack4x8unorm(ud);
+    let n_u = unpack4x8unorm(uu);
+    let s_l = select(fresh, unpack_screen_cloud_raw(n_l), n_l.a >= 0.01 && is_cloud_open_sky_u32(ul) == is_open_sky);
+    let s_r = select(fresh, unpack_screen_cloud_raw(n_r), n_r.a >= 0.01 && is_cloud_open_sky_u32(ur) == is_open_sky);
+    let s_d = select(fresh, unpack_screen_cloud_raw(n_d), n_d.a >= 0.01 && is_cloud_open_sky_u32(ud) == is_open_sky);
+    let s_u = select(fresh, unpack_screen_cloud_raw(n_u), n_u.a >= 0.01 && is_cloud_open_sky_u32(uu) == is_open_sky);
 
     let cross_min = min(fresh, min(min(s_l, s_r), min(s_d, s_u)));
     let cross_max = max(fresh, max(max(s_l, s_r), max(s_d, s_u)));
     let soft_min = 0.5 * (cross_min + min(cross_min, p_min));
     let soft_max = 0.5 * (cross_max + max(cross_max, p_max));
 
-    let parallax_amt = clamp(parallax_px * 0.35, 0.0, 1.0);
-    let pan_amt = smoothstep(1.2, 16.0, motion_half);
+    let motion_amt = max(parallax_amt, pan_amt);
     let delta_h = history - fresh;
     let hi_t = select(vec4(1.0), (soft_max - fresh) / max(delta_h, vec4(1e-5)), delta_h > vec4(1e-5));
     let lo_t = select(vec4(1.0), (soft_min - fresh) / min(delta_h, vec4(-1e-5)), delta_h < vec4(-1e-5));
     let t_clip = clamp(min(min(min(hi_t.r, hi_t.g), min(hi_t.b, hi_t.a)), min(min(lo_t.r, lo_t.g), min(lo_t.b, lo_t.a))), 0.0, 1.0);
     let clamped_hist = fresh + delta_h * t_clip;
-    let clamp_w = mix(0.18, 0.65, max(parallax_amt, pan_amt * 0.30));
+    let clamp_w = mix(0.25, 0.88, motion_amt);
     let limited_hist = mix(history, clamped_hist, clamp_w);
 
-    // High-stability Kalman age ramp prioritizing shimmer-free temporal accumulation:
-    // age 1 -> 0.55, age 2 -> 0.70, age 3 -> 0.78, converged -> 0.90 at rest (0.78 in motion).
-    let alpha_jump = mix(1.0, 1.0 - smoothstep(0.14, 0.38, abs(fresh.a - history.a)), parallax_amt);
+    // Stride-aware multi-sample denoising at rest (~5 samples in 2x2, ~3.5 samples in 4x4)
+    // with crisp motion responsiveness that never drops clouds to low resolution.
+    let alpha_jump = mix(1.0, 1.0 - smoothstep(0.14, 0.36, abs(fresh.a - history.a)), motion_amt);
     let parallax_damp = 1.0 - smoothstep(0.8, 4.0, parallax_px);
-    let target_blend = mix(0.90, 0.78, pan_amt);
+    let rest_blend = select(0.82, 0.72, stride == 4);
+    let move_blend = select(0.55, 0.45, stride == 4);
+    let target_blend = mix(rest_blend, move_blend, motion_amt);
     let age_cap = (prev_age + 0.25) / (prev_age + 1.25);
     let flush_now = refresh_ttl > 12.0;
     let blend_w = select(
@@ -598,7 +638,7 @@ fn compute(input: ComputeInput) {
     );
     let resolved = max(mix(fresh, limited_hist, blend_w), vec4(0.0));
     let next_age = select(min(prev_age + 1.0, 16.0), 1.0, flush_now || stale_reject > 0.75);
-    textureStore(cloud_screen_history, pixel, pack_screen_cloud_dithered(resolved, dither, true));
+    textureStore(cloud_screen_history, pixel, pack_screen_cloud_dithered(resolved, dither, true, is_open_sky));
 
     // Smoothly track opacity-weighted hit depth (snap immediately on clear<->cloud transitions).
     let depth_blend = select(0.0, blend_w * 0.65, fresh_dist > 1.0 && history_meta.x > 1.0);

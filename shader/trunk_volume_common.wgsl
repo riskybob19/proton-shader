@@ -69,7 +69,7 @@ fn trunk_vol_sample_tile(tex: texture_2d<f32>, tx: f32, tile_y: i32, tz: f32) ->
     let ox = f32((ty_u & 3u) * 128u);
     let oy = f32(TRUNK_VOL_Y_OFF) + f32((ty_u >> 2u) * 128u);
     let uv = vec2((ox + tx) * (1.0 / 512.0), (oy + tz) * (1.0 / 768.0));
-    return textureSampleLevel(tex, scattering_atlas_sampler, uv, 0.0);
+    return textureSampleLevel(tex, cloud_noise_atlas_sampler, uv, 0.0);
 }
 
 // Hardware 4-channel trilinear sample of 3D trunk proximity in [0, 1] at world_pos:

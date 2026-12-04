@@ -5,7 +5,7 @@
 //   .g = 12x12 dilated min linear-Z (closest occluder for long-range mountain shadow rays)
 //   .b = 4x4 average linear-Z (4-tap sub-sampled for macro valley/ridge AO)
 fn post(input: PostInput) -> vec4<f32> {
-    if frame.dimension != 0 || (!shadows && contact_ao <= 0.0 && !terrain_reflections) {
+    if frame.dimension != 0 || (!shadows && contact_ao <= 0.0) {
         return vec4(0.0);
     }
     let full_size = vec2<i32>(textureDimensions(scene_depth));
@@ -19,10 +19,10 @@ fn post(input: PostInput) -> vec4<f32> {
     let max_uv_px = full_f - vec2(1.0);
 
     // 4 hardware textureGather ops read all 16 depths of the 4x4 tile (4x fewer depth fetches).
-    let g00 = textureGather(scene_depth, scattering_atlas_sampler, min(base_f + vec2(1.0, 1.0), max_uv_px) * inv_full);
-    let g10 = textureGather(scene_depth, scattering_atlas_sampler, min(base_f + vec2(3.0, 1.0), max_uv_px) * inv_full);
-    let g01 = textureGather(scene_depth, scattering_atlas_sampler, min(base_f + vec2(1.0, 3.0), max_uv_px) * inv_full);
-    let g11 = textureGather(scene_depth, scattering_atlas_sampler, min(base_f + vec2(3.0, 3.0), max_uv_px) * inv_full);
+    let g00 = textureGather(scene_depth, cloud_noise_atlas_sampler, min(base_f + vec2(1.0, 1.0), max_uv_px) * inv_full);
+    let g10 = textureGather(scene_depth, cloud_noise_atlas_sampler, min(base_f + vec2(3.0, 1.0), max_uv_px) * inv_full);
+    let g01 = textureGather(scene_depth, cloud_noise_atlas_sampler, min(base_f + vec2(1.0, 3.0), max_uv_px) * inv_full);
+    let g11 = textureGather(scene_depth, cloud_noise_atlas_sampler, min(base_f + vec2(3.0, 3.0), max_uv_px) * inv_full);
 
     let m4 = max(max(g00, g10), max(g01, g11));
     let max_d4 = max(max(m4.x, m4.y), max(m4.z, m4.w));

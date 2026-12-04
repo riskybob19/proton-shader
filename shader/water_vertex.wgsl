@@ -32,19 +32,22 @@ fn wave_position(input: VertexInput) -> vec3<f32> {
     let world = input.position + frame.camera_position;
     let horiz_sq = dot(input.position.xz, input.position.xz);
 
-    // Water surface waves
+    // Water surface waves (3 non-commensurate cross-sea swells, modulo-TAU time-wrapped)
     if water_displacement && wave_strength > 0.0 && input.fluid == 1u {
         let horiz_dist = sqrt(horiz_sq);
-        let wind = 0.70 + 0.55 * weather_wind() + 0.35 * frame.rain;
-        let p1 = dot(world.xz, vec2(0.8660254, 0.5)) * 1.85 - 2.85 * frame.time;
-        let p2 = dot(world.xz, vec2(-0.35, 0.9367)) * 1.32 - 2.15 * frame.time;
+        let wind = 0.72 + 0.58 * weather_wind() + 0.38 * frame.rain;
+        let p1 = dot(world.xz, vec2(0.8660254, 0.5000)) * 1.35 - fract(2.10 * frame.time * INV_TAU) * 6.2831853;
+        let p2 = dot(world.xz, vec2(-0.4226, 0.9063)) * 0.98 - fract(1.78 * frame.time * INV_TAU) * 6.2831853 + 1.7;
+        let p3 = dot(world.xz, vec2(0.2588, -0.9659)) * 0.68 - fract(1.48 * frame.time * INV_TAU) * 6.2831853 + 3.9;
         let c1 = 0.5 + 0.5 * fast_sin(p1);
         let c2 = 0.5 + 0.5 * fast_sin(p2);
-        let wave = 0.68 * c1 * c1 + 0.32 * c2 * c2 - 0.38;
+        let c3 = 0.5 + 0.5 * fast_sin(p3);
+        let wave = 0.48 * c1 * c1 + 0.32 * c2 * c2 + 0.20 * c3 * c3 - 0.37;
         let distance_fade = 1.0 - smoothstep(0.45, 0.92,
             horiz_dist / max(frame.render_distance, 1.0));
-        let height = clamp(wave * 0.042 * wind * wave_strength, -0.055, 0.055)
-            * distance_fade * (0.1 + 0.9 * input.light.y);
+        let near_calm = mix(0.55, 1.0, smoothstep(3.0, 22.0, horiz_dist));
+        let height = clamp(wave * 0.072 * wind * wave_strength, -0.088, 0.088)
+            * near_calm * distance_fade * (0.06 + 0.94 * input.light.y);
         return input.position + vec3(0.0, height, 0.0);
     }
 
@@ -55,7 +58,7 @@ fn wave_position(input: VertexInput) -> vec3<f32> {
         let sky_fade = smoothstep(0.15, 0.65, input.light.y);
         if sky_fade > 0.0 {
             let wind_base = weather_wind();
-            let storm = frame.rain * 0.75 + frame.thunder * 0.55;
+            let storm = frame.rain * 0.75 + effective_thunder() * 0.55;
             let wind = 0.45 + 0.85 * wind_base + storm;
             let wind_angle = 0.55 + 0.32 * fast_sin(frame.time * 0.06);
             let wind_dir = vec2(fast_cos(wind_angle), fast_sin(wind_angle));

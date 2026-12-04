@@ -188,7 +188,7 @@ fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32, guide: 
     if surface_is_lava(packed) {
         return vec4(lava_boundary_cooling(input.uv, position, distance, surface.normal, packed, input.color.rgb), input.color.a);
     }
-    if frame.dimension != 0 || (contact_ao <= 0.0 && !terrain_reflections && !shadows) {
+    if frame.dimension != 0 || (contact_ao <= 0.0 && !shadows) {
         return input.color;
     }
     var color = input.color.rgb;
@@ -265,7 +265,7 @@ fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32, guide: 
             shadow_chroma = mix(vec3(1.0), chroma_ratio, dir_ss * clamp(eff_direct * 1.25, 0.0, 1.0) * (1.0 - fog));
         }
         color *= (vec3(1.0) - total_occ * (1.0 - fog)) * shadow_chroma;
-        // Upstream Photon GTAO ambient_sss (packed in contact_visibility.a at 0 extra VRAM):
+        // GTAO silhouette-edge ambient_sss (packed in contact_visibility.a at 0 extra VRAM):
         // thin outer leaf rims & grass silhouettes against open sky catch soft sky-dome transmission
         // even under overcast skies or rain, using post-shadow color and zero floor at night.
         if need_ao && surface_is_foliage(packed) && ao.a > 0.02 {
@@ -279,68 +279,6 @@ fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32, guide: 
                 color += f_col * (0.34 * edge_sss * rim_gain);
             }
         }
-        }
-    }
-
-    if terrain_reflections && fog < 1.0 && distance > 0.02 {
-        let reflectance = surface_reflectance(packed);
-        if max(reflectance.r, max(reflectance.g, reflectance.b)) > 0.008 {
-            // Fast 1-tap linear rgba16float path on smooth depth-matched surfaces;
-            // 4-tap depth + voxel-normal bilateral upsample on edges and close corners.
-            var reflected = vec3(0.0);
-            var have_refl = false;
-            if guide.all_match && guide.best_rel_diff < 0.04 && distance > 12.0 {
-                let s0 = textureLoad(reflection_history, guide.best_cell, 0);
-                if s0.a >= 0.0 {
-                    reflected = max(s0.rgb, vec3(0.0));
-                    have_refl = true;
-                }
-            }
-            if !have_refl {
-                let tolerance = max(0.35, 0.055 * distance);
-                let full_size_f = vec2<f32>(textureDimensions(scene_depth));
-                let full_size_i = vec2<i32>(full_size_f);
-                var refl_sum = vec3(0.0);
-                var w_sum = 0.0;
-                for (var tap = 0u; tap < 4u; tap += 1u) {
-                    let off = vec2<i32>(i32(tap & 1u), i32(tap >> 1u));
-                    let q = clamp(guide.corner + off, vec2(0), guide.size - 1);
-                    let sample_val = textureLoad(reflection_history, q, 0);
-                    if sample_val.a >= 0.0 {
-                        let tap_depth = guide.depths[tap];
-                        let tap_uv = (vec2<f32>(q) + 0.5) * guide.inv_size;
-                        let tap_dist = select(distance, length(view_position(tap_uv, tap_depth)), tap_depth > 0.0);
-                        let d_diff = abs(tap_dist - distance);
-                        let depth_w = 1.0 - smoothstep(0.0, tolerance, d_diff);
-                        var n_w = 1.0;
-                        if distance < 22.0 || d_diff > 0.12 * tolerance {
-                            let tap_full = clamp(vec2<i32>(tap_uv * full_size_f), vec2(0), full_size_i - 1);
-                            let tap_surf = surface_at(tap_full);
-                            let ndot = select(0.5, max(dot(surface.normal, tap_surf.normal), 0.0), tap_surf.present);
-                            let n2 = ndot * ndot;
-                            n_w = n2 * n2;
-                        }
-                        let axis = select(1.0 - guide.frac, guide.frac, off == vec2(1));
-                        let w = axis.x * axis.y * depth_w * n_w;
-                        refl_sum += max(sample_val.rgb, vec3(0.0)) * w;
-                        w_sum += w;
-                    }
-                }
-                if w_sum > 0.005 {
-                    reflected = refl_sum / w_sum;
-                } else {
-                    // Clean environment fallback for isolated 1-pixel reflective silhouettes.
-                    let ray = reflect(position / distance, surface.normal);
-                    let sky = surface_sky(packed);
-                    let roughness = 1.0 - surface.smoothness;
-                    let reflect_dir = normalize(vec3(ray.x, max(ray.y, 0.03) + 0.35 * roughness, ray.z));
-                    let radiance = environment_radiance(reflect_dir);
-                    let broad = ambient_atmosphere_light() * 0.45;
-                    let sky_access = smoothstep(0.42, 1.0, sky);
-                    reflected = mix(radiance, broad, roughness * 0.6) * sky_access * smoothstep(-0.25, 0.08, ray.y);
-                }
-            }
-            color += reflected * reflectance * (1.0 - fog);
         }
     }
     return vec4(color, input.color.a);

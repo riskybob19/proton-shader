@@ -11,6 +11,21 @@ fn air_fog_sky_access() -> f32 {
     return smoothstep(0.12, 0.85, frame.eye_light_smooth.y);
 }
 
+// Virtual fog-filled sea-level horizon plane distance for open-sky / unloaded void rays:
+// smoothly extends downward rays (ray.y < 0) across a virtual Y=63 plane filled with
+// atmospheric mist so unloaded space beyond rendered chunks matches border_fog_color
+// seamlessly with zero dark band below the horizon.
+fn air_fog_sky_distance(ray: vec3<f32>) -> f32 {
+    let base_dist = max(frame.render_distance, 32.0);
+    if ray.y >= 0.0 {
+        return base_dist;
+    }
+    let cam_above = max(frame.camera_position.y - FOG_SEA_LEVEL, 0.0);
+    let plane_hit = clamp(cam_above / max(-ray.y, 0.004), base_dist, max(base_dist * 1.85, 640.0));
+    let below_w = smoothstep(0.0, -0.06, ray.y);
+    return mix(base_dist, plane_hit, below_w);
+}
+
 fn exp_layer_path(y0: f32, y1: f32, travel: f32, scale_height: f32) -> f32 {
     if y0 <= 0.0 && y1 <= 0.0 {
         return travel;
@@ -67,18 +82,25 @@ fn raymarch_air_fog(ray: vec3<f32>, distance: f32, jitter: f32, sky_access: f32,
     if !cast_shadow {
         let y_end = y_start + ray.y * travel;
         let density_scale = 0.5 * fog_strength * sky_access;
-        let rayleigh_path = exp_layer_path(y_start - 30.0, y_end - 30.0, travel, 43.3) * density_scale;
-        let mid_xz = frame.camera_position.xz + ray.xz * (0.5 * travel);
-        let noise = textureSampleLevel(wave_noise, wave_noise_sampler, mid_xz * 0.001 + drift, 0.0).a;
-        let mie_path = exp_layer_path(y_start - 7.0, y_end - 7.0, travel, 12.0) * mix(0.80, 1.20, noise) * density_scale;
+        let rayleigh_path = exp_layer_path(y_start - 24.0, y_end - 24.0, travel, 54.0) * density_scale;
+        // Sample boundary-layer mist modulation at the optical centroid of the low fog layer
+        // (not at 0.5 * render_distance kilometers up in empty sky, which projected periodic
+        // patterns onto the overhead solar Mie halo) and fade smoothly to the spatial mean aloft.
+        let layer_h = max(forest_h, 16.0);
+        let eff_dist = min(0.5 * travel, min(layer_h / max(abs(ray.y), 0.04), 260.0));
+        let mid_xz = frame.camera_position.xz + ray.xz * eff_dist;
+        let sn = textureSampleLevel(surface_noise, surface_noise_sampler, mid_xz * 0.001 + drift, 0.0);
+        let horiz_mod = 1.0 - smoothstep(0.12, 0.45, ray.y);
+        let noise = mix(0.53, sn.a, horiz_mod);
+        let mie_path = exp_layer_path(y_start - 5.0, y_end - 5.0, travel, 15.0) * mix(0.80, 1.20, noise) * density_scale;
         let full_scale = fog_strength * sky_access;
         var ground_path = 0.0;
         if has_ground {
             ground_path = layer.x * exp_layer_path(y_start, y_end, travel, h) * full_scale;
         }
-        var bank = 1.0;
+        var bank = 0.72;
         if has_forest || has_dawn {
-            bank = 0.72 + 0.28 * sin(mid_xz.x * 0.011 + cos(mid_xz.y * 0.009));
+            bank = mix(0.72, mix(0.44, 1.00, sn.b), horiz_mod);
         }
         var forest_path = 0.0;
         if has_forest {
@@ -117,18 +139,19 @@ fn raymarch_air_fog(ray: vec3<f32>, distance: f32, jitter: f32, sky_access: f32,
             let y_b = y_a + dz;
             let position = ray * along;
             let world_xz = frame.camera_position.xz + position.xz;
-            let noise = textureSampleLevel(wave_noise, wave_noise_sampler, world_xz * 0.001 + drift, 0.0).a;
+            let sn = textureSampleLevel(surface_noise, surface_noise_sampler, world_xz * 0.001 + drift, 0.0);
+            let noise = sn.a;
             // Integrate vertical exponential layers analytically across [y_a, y_b] so high-altitude
             // downward views match full-res air_fog_transmittance() exactly with zero midpoint error.
-            let d_rayleigh = exp_layer_path(y_a - 30.0, y_b - 30.0, 1.0, 43.3) * half_step_scale;
-            let d_mie = exp_layer_path(y_a - 7.0, y_b - 7.0, 1.0, 12.0) * mix(0.80, 1.20, noise) * half_step_scale;
+            let d_rayleigh = exp_layer_path(y_a - 24.0, y_b - 24.0, 1.0, 54.0) * half_step_scale;
+            let d_mie = exp_layer_path(y_a - 5.0, y_b - 5.0, 1.0, 15.0) * mix(0.80, 1.20, noise) * half_step_scale;
             var ground_step = 0.0;
             if has_ground {
                 ground_step = layer.x * exp_layer_path(y_a, y_b, 1.0, h) * step_scale;
             }
             var forest_step = 0.0;
             if has_forest {
-                let bank = 0.72 + 0.28 * sin(world_xz.x * 0.011 + cos(world_xz.y * 0.009));
+                let bank = mix(0.44, 1.00, sn.b);
                 forest_step = forest.x * exp_layer_path(y_a - 8.0, y_b - 8.0, 1.0, forest_h)
                     * mix(0.68, 1.32, noise) * bank * step_scale;
             }
@@ -139,7 +162,7 @@ fn raymarch_air_fog(ray: vec3<f32>, distance: f32, jitter: f32, sky_access: f32,
             }
             var dawn_step = 0.0;
             if has_dawn {
-                let bank = 0.65 + 0.35 * sin(world_xz.x * 0.017 + cos(world_xz.y * 0.013) + frame.time * 0.025);
+                let bank = mix(0.30, 1.00, sn.b);
                 dawn_step = dawn_mist * exp_layer_path(y_a - 1.5, y_b - 1.5, 1.0, 8.5)
                     * smoothstep(0.25, 0.80, noise) * bank * step_scale;
             }
@@ -163,23 +186,18 @@ fn raymarch_air_fog(ray: vec3<f32>, distance: f32, jitter: f32, sky_access: f32,
         }
     }
 
-    let ambient = 2.0 * PHOTON_ISOTROPIC * photon_ambient_irradiance()
+    // Physical single-scatter Draine/HG + broad multiple-scatter aerosol phase (2-order analytic,
+    // faster and cleaner than a 3-iteration loop while preserving golden forward sunbeam halos).
+    let ambient = 2.0 * INV_FOUR_PI * sky_ambient_irradiance()
         * (ambient_rayleigh * rayleigh * vec3(0.95, 0.99, 1.06) + ambient_mie);
     let cosine = clamp(dot(ray, frame.light_direction), -1.0, 1.0);
     let beam_warmth = mix(vec3(0.94, 0.98, 1.05), vec3(1.10, 1.01, 0.90), smoothstep(-0.25, 0.78, cosine));
-    var direct = vec3(0.0);
-    var scatter_amt = 1.0;
-    var aniso = 1.0;
-    for (var o = 0u; o < 3u; o += 1u) {
-        var mie_p = 0.7 * photon_phase(cosine, 0.5 * aniso) + 0.3 * photon_phase(cosine, -0.2 * aniso);
-        if o == 0u {
-            mie_p = 0.55 * photon_phase(cosine, 0.74) + 0.30 * draine_phase(cosine, 0.60, 12.0) + 0.15 * photon_phase(cosine, -0.20);
-        }
-        direct += scatter_amt * (direct_rayleigh * rayleigh * PHOTON_ISOTROPIC + direct_mie * (mie_p * beam_warmth));
-        scatter_amt *= 0.5;
-        aniso *= 0.7;
-    }
-    direct *= light * (1.0 - 0.52 * frame.rain);
+    let rayleigh_p = INV_FOUR_PI * (0.75 * (1.0 + cosine * cosine));
+    let mie_single = 0.56 * hg_phase(cosine, 0.74) + 0.30 * draine_phase(cosine, 0.60, 12.0) + 0.14 * hg_phase(cosine, -0.22);
+    let mie_multi = 0.58 * hg_phase(cosine, 0.38) + 0.42 * INV_FOUR_PI;
+    let direct_r = direct_rayleigh * rayleigh * (rayleigh_p + 0.65 * INV_FOUR_PI);
+    let direct_m = direct_mie * ((mie_single + 0.68 * mie_multi) * beam_warmth);
+    let direct = (direct_r + direct_m) * (light * (1.0 - 0.52 * frame.rain));
     let total_scatter = ambient + direct * (1.0 + evening_glow);
     let visibility = clamp(1.0 - frame.blindness - frame.darkness, 0.0, 1.0);
     return AirFog(total_scatter * visibility, transmittance);
@@ -199,7 +217,7 @@ fn exp_layer_path_p0(y0: f32, y1: f32, travel: f32, scale_height: f32, p0: f32) 
 }
 
 // Fast exact closed-form analytic air-fog transmittance reading precomputed frame-uniform
-// coefficients + camera-altitude p0 exponentials from sky_lighting (zero wave_noise fetch,
+// coefficients + camera-altitude p0 exponentials from sky_lighting (zero surface_noise fetch,
 // half the exp() calls, uniform zero-layer skipping).
 fn air_fog_transmittance(ray: vec3<f32>, distance: f32, sky_access: f32) -> vec3<f32> {
     if distance <= 0.0 {
@@ -218,8 +236,8 @@ fn air_fog_transmittance(ray: vec3<f32>, distance: f32, sky_access: f32) -> vec3
     let y_end = y_start + ray.y * distance;
     let full_scale = fog_strength * sky_access;
     let density_scale = 0.5 * full_scale;
-    let rayleigh_path = exp_layer_path_p0(y_start - 30.0, y_end - 30.0, distance, 43.3, fp_c.g) * density_scale;
-    let mie_path = exp_layer_path_p0(y_start - 7.0, y_end - 7.0, distance, 12.0, fp_c.b) * density_scale;
+    let rayleigh_path = exp_layer_path_p0(y_start - 24.0, y_end - 24.0, distance, 54.0, fp_c.g) * density_scale;
+    let mie_path = exp_layer_path_p0(y_start - 5.0, y_end - 5.0, distance, 15.0, fp_c.b) * density_scale;
 
     var droplets = 0.0;
     if forest.x > 1e-5 {

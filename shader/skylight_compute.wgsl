@@ -4,7 +4,7 @@ const SKYLIGHT_COEFFICIENTS: u32 = 9u;
 
 var<workgroup> coefficients_by_lane: array<array<vec3<f32>, SKYLIGHT_COEFFICIENTS>, SKYLIGHT_WORKGROUP_SIZE>;
 
-// Photon projects hemispherical radiance into order-two SH. This orthonormal
+// Order-2 hemispherical spherical-harmonic skylight projection. This orthonormal
 // basis uses Horizon's Y-up world coordinates.
 fn skylight_basis(direction: vec3<f32>) -> array<f32, SKYLIGHT_COEFFICIENTS> {
     let x = direction.x;

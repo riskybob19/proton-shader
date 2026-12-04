@@ -200,7 +200,7 @@ fn terrain_shadow_biased(position: vec3<f32>, normal: vec3<f32>, skylight: f32, 
     }
     let stbn = sample_stbn(vec2<i32>(pixel_cell), frame.frame_index);
     let inv_dpb = 1.0 / max(pack_shadow_depth_per_block(), 1e-6);
-    // Upstream Photon back-facing SSS early-out: strictly back-facing (n_dot_l < -0.001) skips PCF.
+    // Back-facing surfaces skip PCF and sample blocker thickness directly for SSS.
     if n_dot_l < -0.001 {
         var back_thickness = 0.0;
         if subsurface > 0.0 {
@@ -271,44 +271,48 @@ fn sample_skylight_cube(normal: vec3<f32>) -> vec3<f32> {
 
 fn terrain_skylight(normal: vec3<f32>, sky_level: f32, ao: f32, subsurface: f32, leaves: bool) -> vec3<f32> {
     let falloff = sky_level * sky_level;
-    let up = photon_ambient_irradiance();
+    let up = sky_ambient_irradiance();
     var irradiance = up;
     if directional_skylight && falloff > 0.0 {
         let directional = sample_skylight_cube(normal);
-        irradiance = mix(up, directional * PHOTON_SKY_IRRADIANCE_SCALE, falloff);
+        irradiance = mix(up, directional * SKY_IRRADIANCE_SCALE, falloff);
     }
-    let transmitted_sky = select(0.5 * up * ao, 0.55 * up + 0.20 * irradiance, leaves);
+    let transmitted_sky = select(0.5 * up * ao, 0.68 * up + 0.28 * irradiance, leaves);
     let scattered = mix(irradiance, transmitted_sky, subsurface);
     return scattered * (ao * falloff);
 }
 
 fn surface_blocklight(position: vec3<f32>, light_levels: vec2<f32>, ao: f32, directional: f32) -> vec3<f32> {
-    let block = light_levels.x;
-    if block <= 0.0 {
+    let b = clamp(light_levels.x, 0.0, 1.0);
+    if b <= 0.001 {
         return vec3(0.0);
     }
-    let b2 = block * block;
-    let b3 = b2 * block;
-    let b4 = b2 * b2;
-    let b8 = b4 * b4;
-    // Physical inverse-square decay curve without a high low-end linear shelf
-    // (eliminates Minecraft's jagged level-1..2 Manhattan diamond contours on terrain).
-    let outer_fade = smoothstep(0.04, 0.26, block);
-    var falloff = (b8 + 0.36 * b4 + 0.22 * b3 + 0.04 * b2) * outer_fade;
-    falloff *= mix(ao * ao, 1.0, clamp(falloff, 0.0, 1.0));
+    // Physical inverse-square emitter falloff mapped from normalized Minecraft light distance
+    // (d = (1 - b) * 14 blocks) with smooth outer cutoff to prevent Manhattan diamond banding.
+    let dist_blk = (1.0 - b) * 14.0;
+    let inv_sq = 1.0 / (1.0 + 0.16 * dist_blk * dist_blk);
+    let edge_fade = smoothstep(0.03, 0.24, b);
+    let core_glow = pow(b, 10.0) * 1.45;
+    var atten = (inv_sq * 1.25 + core_glow) * edge_fade;
+    atten *= mix(ao * ao, 1.0, clamp(atten * 0.65, 0.0, 1.0));
     if frame.darkness > 0.0 {
-        let pulse = ao * photon_dampen(abs(cos(2.0 * frame.time))) * 0.67 + 0.2;
-        falloff *= mix(1.0, pulse, frame.darkness);
+        let wave = 0.5 + 0.5 * cos(2.0 * frame.time);
+        atten *= mix(1.0, 0.22 + 0.65 * ao * wave, frame.darkness);
     }
-    falloff *= 1.0 - (0.2 + 0.2 * photon_daylight().noon) * light_levels.y;
-    falloff += min(2.7 * b8 * b4, 0.9) * outer_fade;
+    // Smooth eye-adaptation contrast reduction under bright sunlit sky exposure.
+    let day_adapt = 1.0 - (0.18 + 0.24 * solar_phase().day) * light_levels.y;
+    atten *= day_adapt;
 
-    const WARM_BLOCKLIGHT = vec3(1.0, 0.56, 0.24);
-    return WARM_BLOCKLIGHT * (6.0 * falloff * directional);
+    // Blackbody warmth gradient: bright incandescent 2500 K core cooling to 1850 K amber fringe.
+    let emitter_tint = mix(vec3(1.00, 0.48, 0.18), vec3(1.00, 0.68, 0.36), smoothstep(0.45, 0.98, b));
+    return emitter_tint * (4.6 * atten * directional);
 }
 
+// Soft micro-roughness diffuse wrap: eases grazing Lambertian falloff without flattening shadows.
 fn terrain_lift(x: f32, amount: f32) -> f32 {
-    return x * (1.0 + amount) / (1.0 + x * amount);
+    let c = clamp(x, 0.0, 1.0);
+    let soft = pow(max(c, 1e-6), 0.78) * step(1e-6, c);
+    return mix(c, soft, clamp(amount, 0.0, 1.0));
 }
 
 fn surface_fog(color: vec4<f32>, position: vec3<f32>) -> Surface {
@@ -367,7 +371,7 @@ fn surface_fog(color: vec4<f32>, position: vec3<f32>) -> Surface {
         let fog_factor = max(border, haze);
         let base_end = mix(vec3(0.012, 0.008, 0.026), vec3(0.024, 0.013, 0.046),
             1.0 - smoothstep(0.0, 0.55, abs(dir.y)));
-        let sun_scatter = vec3(0.065, 0.032, 0.055) * photon_phase(cos_es, 0.58) * smoothstep(48.0, 180.0, dist);
+        let sun_scatter = vec3(0.065, 0.032, 0.055) * hg_phase(cos_es, 0.58) * smoothstep(48.0, 180.0, dist);
         return Surface(vec4(mix(color.rgb, base_end + sun_scatter, clamp(fog_factor, 0.0, 1.0)), color.a));
     }
 
