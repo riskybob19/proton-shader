@@ -31,7 +31,7 @@ fn cloud_layer(coord: vec2<f32>, elevation: f32) -> CloudLayer {
     let base = 0.5 + 0.56 * (broad.x - 0.5)
         + 0.28 * (detail.x - 0.5) * middle_fade + 0.16 * (fine - 0.5) * detail_fade;
     let humidity = cloud_weather().y;
-    let threshold = mix(0.81, 0.35, cloud_cover) - 0.12 * frame.rain - 0.045 * (humidity - 0.5);
+    let threshold = mix(0.81, 0.35, cloud_cover) - 0.12 * rain_cloud() - 0.045 * (humidity - 0.5);
     let gradient = 0.56 * broad.yz + (0.28 * 2.03) * middle_fade * (detail.yz * CLOUD_ROTATION);
     return CloudLayer(smoothstep(threshold, threshold + 0.19, base), gradient);
 }
@@ -76,7 +76,7 @@ fn cumulus_coverage_range(stratus: f32) -> vec2<f32> {
     let humidity = cw.y;
     let conv_lift = diurnal_convection() * (1.0 - 0.80 * stratus) * smoothstep(0.22, 0.32, humidity);
     let slider_bias = max(cloud_cover - 0.55, 0.0) * 0.24;
-    let rh_eff = clamp(humidity + 0.08 * conv_lift + slider_bias + 0.55 * frame.rain + 0.38 * effective_thunder(), 0.0, 0.99);
+    let rh_eff = clamp(humidity + 0.08 * conv_lift + slider_bias + 0.55 * rain_cloud() + 0.38 * effective_thunder(), 0.0, 0.99);
     // Sundqvist cloud fraction: f = 1 - sqrt((1 - RH) / (1 - RH_crit)) above critical RH.
     let rh_crit = mix(0.28, 0.22, stratus);
     let excess = clamp((rh_eff - rh_crit) / max(1.0 - rh_crit, 0.1), 0.0, 1.0);
@@ -104,7 +104,7 @@ fn weather_map_synthesize(world: vec2<f32>) -> vec4<f32> {
     let temp = cw.x;
     let wind = weather_wind();
     let stratus_g = cumulus_stratus();
-    let rain = frame.rain;
+    let rain = rain_cloud();
     let thunder = effective_thunder();
     let cycle = weather_cycle();
     let cycle_shift = vec2(cos(cycle), sin(cycle)) * 0.025;
@@ -370,7 +370,7 @@ fn cloud_environment(direction: vec3<f32>, air: vec3<f32>) -> vec3<f32> {
     let ambient = ambient_atmosphere_light();
     let light = direct_atmosphere_light();
     let cloud_tint = ambient * vec3(0.63, 0.68, 0.79);
-    let rain_fade = 1.0 - 0.33 * frame.rain;
+    let rain_fade = 1.0 - 0.33 * rain_cloud();
     let cirrus = mix(air, (cloud_tint + 0.04 * light) * rain_fade,
         wisps * 0.36 * horizon_fade);
     let layer_height = max(CLOUD_LAYER_HEIGHT - frame.camera_position.y, 0.0);
@@ -431,14 +431,17 @@ fn mid_stratus() -> f32 {
 // embedded natively inside the unified Nubis3 troposphere (Y = 390..495 m).
 fn mid_coverage(stratus: f32) -> vec2<f32> {
     let cw = cloud_weather();
-    let rh = clamp(cw.y + max(cloud_cover - 0.55, 0.0) * 0.24 + 0.48 * frame.rain + 0.30 * effective_thunder(), 0.0, 0.99);
+    let rh = clamp(cw.y + max(cloud_cover - 0.55, 0.0) * 0.24 + 0.48 * rain_cloud() + 0.30 * effective_thunder(), 0.0, 0.99);
     let excess = clamp((rh - 0.20) / 0.80, 0.0, 1.0);
     let sundqvist = 1.0 - sqrt(max(1.0 - excess, 0.0));
     let wind = weather_wind();
-    // Active across normal partly-cloudy & breezy skies while clearing cleanly on dry high-pressure days.
-    let mid_dry_gate = smoothstep(0.22, 0.40, rh);
-    let ac_scale = clamp((0.26 * mid_dry_gate + 0.62 * sundqvist) * smoothstep(0.12, 0.62, wind + 0.14), 0.0, 0.95);
-    let as_scale = clamp((0.22 * mid_dry_gate + 0.68 * sundqvist) * smoothstep(0.15, 0.60, rh * (0.50 + 0.50 * wind)), 0.0, 0.95);
+    // Transitional synoptic regime gate: altocumulus/altostratus appear ~25-30% of the
+    // 8-day weather cycle (ahead of fronts / humid mornings) rather than every sunny afternoon.
+    let mid_dry_gate = smoothstep(0.26, 0.44, rh);
+    let regime_wave = 0.5 + 0.5 * sin(weather_cycle() * 2.0 + 1.1);
+    let mid_regime = smoothstep(0.58, 0.90, regime_wave + 0.35 * smoothstep(0.55, 0.90, rh));
+    let ac_scale = clamp((0.26 * mid_dry_gate + 0.62 * sundqvist) * smoothstep(0.12, 0.62, wind + 0.14) * mid_regime, 0.0, 0.95);
+    let as_scale = clamp((0.22 * mid_dry_gate + 0.68 * sundqvist) * smoothstep(0.15, 0.60, rh * (0.50 + 0.50 * wind)) * mid_regime, 0.0, 0.95);
     let lo = mix(ac_scale * 0.22, as_scale * 0.42, stratus);
     let hi = mix(ac_scale * 0.92, as_scale * 0.88, stratus);
     return clamp(vec2(lo, hi) * clamp(cloud_cover / 0.55, 0.0, 1.35), vec2(0.0), vec2(1.0));
@@ -570,12 +573,12 @@ fn nubis_dimensional_profile_weather(world: vec3<f32>, altitude: f32, weather: v
     var mid_dp = 0.0;
     var mid_detail = 0.86;
     var mid_h = 0.5;
-    let storm_suppress = 1.0 - smoothstep(0.20, 0.65, max(frame.rain, effective_thunder()));
+    let storm_suppress = 1.0 - smoothstep(0.20, 0.65, max(rain_cloud(), effective_thunder()));
     if altitude > 425.0 && altitude < 495.0 && storm_suppress > 0.01 && conv_dp < 0.28 {
         let mid_s = mid_stratus();
         let mcov = mid_coverage(mid_s);
         if mcov.y > 0.001 {
-            let span = mix(54.0, 68.0, smoothstep(0.20, 0.80, mcov.y));
+            let span = mix(36.0, 48.0, smoothstep(0.20, 0.80, mcov.y));
             let mh = (altitude - 425.0) / span;
             if mh > 0.0 && mh < 1.0 {
                 let p = world.xz + cloud_drift(frame.time, 2u);

@@ -8,7 +8,7 @@ fn post(input: PostInput) -> vec4<f32> {
     if frame.dimension != 0 || (!shadows && contact_ao <= 0.0) {
         return vec4(0.0);
     }
-    let full_size = vec2<i32>(textureDimensions(scene_depth));
+    let full_size = vec2<i32>(textureDimensions(opaque_depth));
     let full_f = vec2<f32>(full_size);
     let inv_full = 1.0 / full_f;
     let max_px = full_size - 1;
@@ -19,10 +19,10 @@ fn post(input: PostInput) -> vec4<f32> {
     let max_uv_px = full_f - vec2(1.0);
 
     // 4 hardware textureGather ops read all 16 depths of the 4x4 tile (4x fewer depth fetches).
-    let g00 = textureGather(scene_depth, cloud_noise_atlas_sampler, min(base_f + vec2(1.0, 1.0), max_uv_px) * inv_full);
-    let g10 = textureGather(scene_depth, cloud_noise_atlas_sampler, min(base_f + vec2(3.0, 1.0), max_uv_px) * inv_full);
-    let g01 = textureGather(scene_depth, cloud_noise_atlas_sampler, min(base_f + vec2(1.0, 3.0), max_uv_px) * inv_full);
-    let g11 = textureGather(scene_depth, cloud_noise_atlas_sampler, min(base_f + vec2(3.0, 3.0), max_uv_px) * inv_full);
+    let g00 = textureGather(opaque_depth, cloud_noise_atlas_sampler, min(base_f + vec2(1.0, 1.0), max_uv_px) * inv_full);
+    let g10 = textureGather(opaque_depth, cloud_noise_atlas_sampler, min(base_f + vec2(3.0, 1.0), max_uv_px) * inv_full);
+    let g01 = textureGather(opaque_depth, cloud_noise_atlas_sampler, min(base_f + vec2(1.0, 3.0), max_uv_px) * inv_full);
+    let g11 = textureGather(opaque_depth, cloud_noise_atlas_sampler, min(base_f + vec2(3.0, 3.0), max_uv_px) * inv_full);
 
     let m4 = max(max(g00, g10), max(g01, g11));
     let max_d4 = max(max(m4.x, m4.y), max(m4.z, m4.w));
@@ -43,10 +43,10 @@ fn post(input: PostInput) -> vec4<f32> {
 
     var max_d12 = max_d4;
     let center = base + vec2(2, 2);
-    max_d12 = max(max_d12, textureLoad(scene_depth, clamp(center + vec2(4, 0), vec2(0), max_px), 0));
-    max_d12 = max(max_d12, textureLoad(scene_depth, clamp(center + vec2(-4, 0), vec2(0), max_px), 0));
-    max_d12 = max(max_d12, textureLoad(scene_depth, clamp(center + vec2(0, 4), vec2(0), max_px), 0));
-    max_d12 = max(max_d12, textureLoad(scene_depth, clamp(center + vec2(0, -4), vec2(0), max_px), 0));
+    max_d12 = max(max_d12, textureLoad(opaque_depth, clamp(center + vec2(4, 0), vec2(0), max_px), 0));
+    max_d12 = max(max_d12, textureLoad(opaque_depth, clamp(center + vec2(-4, 0), vec2(0), max_px), 0));
+    max_d12 = max(max_d12, textureLoad(opaque_depth, clamp(center + vec2(0, 4), vec2(0), max_px), 0));
+    max_d12 = max(max_d12, textureLoad(opaque_depth, clamp(center + vec2(0, -4), vec2(0), max_px), 0));
 
     let out_z4 = select(0.0, linear_z(max_d4), max_d4 > 0.0);
     let out_z12 = select(0.0, linear_z(max_d12), max_d12 > 0.0);

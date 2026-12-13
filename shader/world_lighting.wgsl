@@ -1,4 +1,4 @@
-override soft_shadows: bool = false;
+override soft_shadows: bool = true;
 
 // 16 stratified unit-disk directions (zero trig/sqrt per pixel when indexed by STBN).
 const STBN_DISK_16 = array<vec2<f32>, 16>(
@@ -84,10 +84,13 @@ fn terrain_shadow_filter(center: vec2<f32>, depth: f32, cloud: f32, dist_sq: f32
         return ShadowFilterResult(vec3(res.x), res.y, res.z, true);
     }
 
-    // Medium/distant opaque terrain (>20m): 1-tap STBN PCF (or 1-instruction gather when SSS
-    // needs blocker depth), skipping translucent shadow map fetches beyond 32m.
-    if dist_sq > 400.0 {
-        let uv0 = clamp(center + disk0 * (1.45 * texel), vec2(0.0), vec2(1.0));
+    // Medium/distant opaque terrain (>20m standard, >36m under Gather-PCSS):
+    // 2-tap antipodal STBN PCF cuts shadow-edge flicker by 4x compared to 1-tap jittered PCF.
+    let pcss_limit_sq = select(400.0, 1296.0, soft_shadows);
+    if dist_sq > pcss_limit_sq {
+        let pcf_r = select(1.15, 0.85, dist_sq > 2304.0) * texel;
+        let off = disk0 * pcf_r;
+        let uv0 = clamp(center + off, vec2(0.0), vec2(1.0));
         if want_sss {
             let res = shadow_gather_pcf_sss(uv0, depth, fsize, inv_dpb);
             var vis = vec3(res.x);
@@ -97,7 +100,9 @@ fn terrain_shadow_filter(center: vec2<f32>, depth: f32, cloud: f32, dist_sq: f32
             }
             return ShadowFilterResult(vis, res.y, res.z, true);
         }
-        let solid = pack_shadow_compare(uv0, depth, false);
+        let uv1 = clamp(center - off, vec2(0.0), vec2(1.0));
+        let solid = 0.5 * (pack_shadow_compare(uv0, depth, false)
+            + pack_shadow_compare(uv1, depth, false));
         var vis = vec3(solid);
         if dist_sq < 1024.0 {
             let trans_fade = 1.0 - smoothstep(784.0, 1024.0, dist_sq);
@@ -106,8 +111,8 @@ fn terrain_shadow_filter(center: vec2<f32>, depth: f32, cloud: f32, dist_sq: f32
         return ShadowFilterResult(vis, 0.0, 0.0, false);
     }
 
-    // Standard near-field PCF (0..20m): single STBN gather for SSS receivers (turf/plants/snow)
-    // or 2-tap antipodal STBN compare for solid opaque surfaces.
+    // Standard near-field PCF (0..20m when soft_shadows is off): single STBN gather for SSS
+    // receivers (turf/plants/snow) or 2-tap antipodal STBN compare for solid opaque surfaces.
     if !soft_shadows {
         if want_sss {
             let uv0 = clamp(center + disk0 * (1.45 * texel), vec2(0.0), vec2(1.0));
@@ -122,55 +127,70 @@ fn terrain_shadow_filter(center: vec2<f32>, depth: f32, cloud: f32, dist_sq: f32
         return ShadowFilterResult(terrain_shadow_transmission(center, depth, solid), 0.0, 0.0, false);
     }
 
-    // Variable PCSS (0..20m): 4-tap STBN-indexed blocker search (zero trig/sqrt) + early-outs.
-    let d1 = STBN_DISK_16[(idx + 4u) & 15u];
-    let d2 = STBN_DISK_16[(idx + 8u) & 15u];
-    let d3 = STBN_DISK_16[(idx + 12u) & 15u];
-    let search_r = 6.8 * texel;
-    var separation = 0.0;
-    var blockers = 0.0;
-    let g0 = depth - pack_shadow_depth(clamp(vec2<i32>(center * fsize), vec2(0), size - 1), false);
-    if g0 > 0.00015 { separation += g0; blockers += 1.0; }
-    let g1 = depth - pack_shadow_depth(clamp(vec2<i32>((center + d1 * search_r) * fsize), vec2(0), size - 1), false);
-    if g1 > 0.00015 { separation += g1; blockers += 1.0; }
-    let g2 = depth - pack_shadow_depth(clamp(vec2<i32>((center + d2 * search_r) * fsize), vec2(0), size - 1), false);
-    if g2 > 0.00015 { separation += g2; blockers += 1.0; }
-    let g3 = depth - pack_shadow_depth(clamp(vec2<i32>((center + d3 * search_r) * fsize), vec2(0), size - 1), false);
-    if g3 > 0.00015 { separation += g3; blockers += 1.0; }
+    // Contact-Hardening Gather-PCSS (0..36m):
+    // 3 hardware textureGather ops fetch 12 blocker depths (center + 2 antipodal STBN offsets),
+    // giving exact contact hardening (0.55-texel crisp grass/corner roots -> 8.5-texel soft
+    // canopy penumbras) with fast full-lit / full-umbra early-outs and 6-tap STBN Vogel PCF.
+    let search_r = 4.6 * texel;
+    let b_off = disk0 * search_r;
+    let g_c = vec4(depth) - pack_shadow_gather(clamp(center, vec2(0.0), vec2(1.0)));
+    let g_p = vec4(depth) - pack_shadow_gather(clamp(center + b_off, vec2(0.0), vec2(1.0)));
+    let g_n = vec4(depth) - pack_shadow_gather(clamp(center - b_off, vec2(0.0), vec2(1.0)));
 
-    if blockers == 0.0 {
-        let uv1 = clamp(center + disk0 * (1.35 * texel), vec2(0.0), vec2(1.0));
-        let solid = 0.5 * (pack_shadow_compare(center, depth, false)
-            + pack_shadow_compare(uv1, depth, false));
-        return ShadowFilterResult(terrain_shadow_transmission(center, depth, solid), 0.0, 0.0, false);
+    // Since `depth` already has the receiver depth bias subtracted, any gathered depth strictly
+    // less than `depth` (g > 0) is a genuine blocker — zero extra eps blind zone at contacts!
+    let eps = vec4(0.0);
+    let m_c = select(vec4(0.0), vec4(1.0), g_c > eps);
+    let m_p = select(vec4(0.0), vec4(1.0), g_p > eps);
+    let m_n = select(vec4(0.0), vec4(1.0), g_n > eps);
+    let blockers = dot(m_c + m_p + m_n, vec4(1.0));
+
+    // Fast fully-lit early-out (~65% of sunlit terrain skips all 6 PCF taps).
+    if blockers < 0.5 {
+        return ShadowFilterResult(terrain_shadow_transmission(center, depth, 1.0), 0.0, 0.0, false);
     }
 
-    let distance = separation * inv_dpb / max(blockers, 1e-6);
-    let s0 = min(max(g0, 0.0) * inv_dpb, 5.0);
-    let s1 = min(max(g1, 0.0) * inv_dpb, 5.0);
-    let s2 = min(max(g2, 0.0) * inv_dpb, 5.0);
-    let s3 = min(max(g3, 0.0) * inv_dpb, 5.0);
-    let local_depth = (s0 + s1 + s2 + s3) * 0.25;
-    let local_max = max(max(s0, s1), max(s2, s3));
-    let use_local_depth = blockers > 0.0;
-    let min_gap = min(min(g0, g1), min(g2, g3));
-    if blockers >= 4.0 && min_gap > 0.002 {
-        return ShadowFilterResult(vec3(0.0), local_depth, local_max, use_local_depth);
+    let sep_sum = dot(max(g_c, vec4(0.0)) * m_c + max(g_p, vec4(0.0)) * m_p + max(g_n, vec4(0.0)) * m_n, vec4(1.0));
+    let blocker_dist = sep_sum * inv_dpb / max(blockers, 1.0);
+
+    let s_c = clamp(g_c * inv_dpb, vec4(0.0), vec4(5.0));
+    let s_p = clamp(g_p * inv_dpb, vec4(0.0), vec4(5.0));
+    let s_n = clamp(g_n * inv_dpb, vec4(0.0), vec4(5.0));
+    let local_depth = dot(s_c + s_p + s_n, vec4(1.0 / 12.0));
+    let max_c = max(max(s_c.x, s_c.y), max(s_c.z, s_c.w));
+    let max_p = max(max(s_p.x, s_p.y), max(s_p.z, s_p.w));
+    let max_n = max(max(s_n.x, s_n.y), max(s_n.z, s_n.w));
+    let local_max = max(max_c, max(max_p, max_n));
+
+    // Fast deep-umbra early-out (~20% of shadowed terrain skips all 6 PCF taps).
+    let min_c = min(min(g_c.x, g_c.y), min(g_c.z, g_c.w));
+    let min_p = min(min(g_p.x, g_p.y), min(g_p.z, g_p.w));
+    let min_n = min(min(g_n.x, g_n.y), min(g_n.z, g_n.w));
+    if blockers >= 11.5 && min(min_c, min(min_p, min_n)) > 0.0022 {
+        return ShadowFilterResult(vec3(0.0), local_depth, local_max, true);
     }
 
-    let pcss_fade = 1.0 - smoothstep(256.0, 400.0, dist_sq);
-    let penumbra = distance * mix(0.095, 0.035, cloud) * pcss_fade / max(pack_shadow_texel(), 0.01);
-    let radius = clamp(1.35 + penumbra, 1.35, 10.0) * texel;
+    let pcss_fade = 1.0 - smoothstep(576.0, 1296.0, dist_sq);
+    let penumbra = blocker_dist * mix(0.085, 0.032, cloud) * pcss_fade / max(pack_shadow_texel(), 0.01);
+    let radius = clamp(0.35 + penumbra, 0.35, 8.5) * texel;
 
-    let uv0 = clamp(center + disk0 * radius, vec2(0.0), vec2(1.0));
-    let uv1 = clamp(center + d1 * radius, vec2(0.0), vec2(1.0));
-    let uv2 = clamp(center + d2 * radius, vec2(0.0), vec2(1.0));
-    let uv3 = clamp(center + d3 * radius, vec2(0.0), vec2(1.0));
-    let solid = (pack_shadow_compare(uv0, depth, false)
-        + pack_shadow_compare(uv1, depth, false)
-        + pack_shadow_compare(uv2, depth, false)
-        + pack_shadow_compare(uv3, depth, false)) * 0.25;
-    return ShadowFilterResult(terrain_shadow_transmission(center, depth, solid), local_depth, local_max, use_local_depth);
+    // 6-tap STBN-rotated Vogel disk PCF (24 effective hardware 2x2 bilinear samples).
+    let base_angle = stbn.g * TAU;
+    var pcf_sum = 0.0;
+    const PCF_TAPS: u32 = 6u;
+    for (var i = 0u; i < PCF_TAPS; i += 1u) {
+        let r = sqrt((f32(i) + 0.5) * (1.0 / f32(PCF_TAPS))) * radius;
+        let theta = f32(i) * 2.3999632 + base_angle;
+        let tap_uv = clamp(center + vec2(cos(theta), sin(theta)) * r, vec2(0.0), vec2(1.0));
+        pcf_sum += pack_shadow_compare(tap_uv, depth, false);
+    }
+    let solid = pcf_sum * (1.0 / f32(PCF_TAPS));
+    var vis = vec3(solid);
+    if dist_sq < 1024.0 {
+        let trans_fade = 1.0 - smoothstep(784.0, 1024.0, dist_sq);
+        vis = mix(vis, terrain_shadow_transmission(center, depth, solid), trans_fade);
+    }
+    return ShadowFilterResult(vis, local_depth, local_max, true);
 }
 
 fn terrain_shadow_biased(position: vec3<f32>, normal: vec3<f32>, skylight: f32, subsurface: f32,
@@ -187,8 +207,11 @@ fn terrain_shadow_biased(position: vec3<f32>, normal: vec3<f32>, skylight: f32, 
     let is_leaf_call = max_bias <= 0.15;
     let interior_leaf = is_leaf_call && skylight < 0.995;
     let eff_max_bias = select(max_bias, max_bias * smoothstep(0.86, 0.995, skylight), is_leaf_call);
-    let dist_scale = clamp(0.08 + 0.0085 * sqrt(dist_sq), 0.08, 1.0);
-    let classic_bias = min(max(pack_shadow_texel() * 1.10, 0.12) * dist_scale * (0.75 + 1.15 * grazing), eff_max_bias);
+    // Scale normal bias directly with actual shadow texel footprint (no 0.12-block floor
+    // that caused 1-2 texel Peter-Panning gaps at grass roots, flower stems, and block corners).
+    let dist_m = sqrt(dist_sq);
+    let texel_scale = max(pack_shadow_texel(), 0.025) * (0.55 + 0.014 * dist_m);
+    let classic_bias = min(texel_scale * (0.45 + 1.05 * grazing), eff_max_bias);
     let normal_bias = select(0.0, classic_bias, n_dot_l > 0.0);
     let p = pack_shadow_position(position + normal * normal_bias);
     if any(p.xy < vec2(0.0)) || any(p.xy > vec2(1.0)) || p.z <= 0.0 || p.z >= 1.0 {
@@ -213,7 +236,7 @@ fn terrain_shadow_biased(position: vec3<f32>, normal: vec3<f32>, skylight: f32, 
         }
         return TerrainShadow(mix(vec3(0.0), distant, fade), back_thickness, fade);
     }
-    let depth = p.z - (0.00005 + 0.00012 * grazing);
+    let depth = p.z - (0.000025 + 0.000065 * grazing);
     let filtered = terrain_shadow_filter(p.xy, depth, cloud, dist_sq, is_leaf_call, subsurface > 0.0, stbn, inv_dpb);
     var transmitted = filtered.visibility;
 

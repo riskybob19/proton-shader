@@ -18,7 +18,7 @@ fn compute(input: ComputeInput) {
         return;
     }
 
-    let full_size = vec2<i32>(textureDimensions(scene_depth));
+    let full_size = vec2<i32>(textureDimensions(opaque_depth));
     let use_full = use_full_res_clouds(full_res_clouds, full_size);
     let size = select(max(full_size / 2, vec2(1)), full_size, use_full);
     let stride = cloud_trace_stride(size);
@@ -45,30 +45,37 @@ fn compute(input: ComputeInput) {
     );
     let pixel = min(tile * stride + bayer_off, size - 1);
 
-    // Match cloud_screen_compute.wgsl's exact depth load (1:1 in full-res, 2x2 min-depth in 0.5x).
+    // Match cloud_screen_compute.wgsl's exact opaque_depth load (1:1 in full-res, 2x2 min-depth in 0.5x)
+    // so clouds behind translucent glass/ice stay open-sky full resolution.
     var depth: f32;
     if use_full {
-        depth = textureLoad(scene_depth, min(pixel, full_size - 1), 0);
+        depth = textureLoad(opaque_depth, min(pixel, full_size - 1), 0);
     } else {
         let full_base = min(pixel * 2, full_size - 1);
         let full_hi = min(full_base + vec2(1, 1), full_size - 1);
-        let d00 = textureLoad(scene_depth, full_base, 0);
-        let d10 = textureLoad(scene_depth, vec2(full_hi.x, full_base.y), 0);
-        let d01 = textureLoad(scene_depth, vec2(full_base.x, full_hi.y), 0);
-        let d11 = textureLoad(scene_depth, full_hi, 0);
+        let d00 = textureLoad(opaque_depth, full_base, 0);
+        let d10 = textureLoad(opaque_depth, vec2(full_hi.x, full_base.y), 0);
+        let d01 = textureLoad(opaque_depth, vec2(full_base.x, full_hi.y), 0);
+        let d11 = textureLoad(opaque_depth, full_hi, 0);
         depth = min(min(d00, d10), min(d01, d11));
     }
 
+    // 4-channel Spatiotemporal Blue Noise (STBN) advancing cleanly once per tile cycle,
+    // paired with a cycle-locked R2 sub-pixel ray offset for temporal super-sampling on cloud rims
+    // (avoids 16 % 8 == 0 Halton phase-locking under 4x4 Bayer).
+    let stbn_cycle = select(frame.frame_index >> 4u, frame.frame_index >> 2u, stride == 2);
+    let r2_phase = f32(stbn_cycle & 63u);
+    let sub_px = (vec2(fract(r2_phase * 0.75487767), fract(r2_phase * 0.56984029)) - 0.5) * 0.50;
     let res = vec2<f32>(size);
     let uv = (vec2<f32>(pixel) + 0.5) / res;
-    let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let ray = sky_world_ray(ndc);
+    let trace_uv = clamp((vec2<f32>(pixel) + 0.5 + sub_px) / res, vec2(0.0), vec2(1.0));
+    let ray = horizon_view_direction(trace_uv);
 
     let eye_y = frame.camera_position.y;
     let above_clouds = eye_y >= CLOUD_BASE - 8.0;
     var max_dist = 12000.0;
     if depth > 0.0 {
-        let terrain_pos = view_position(uv, depth);
+        let terrain_pos = view_position_unjittered(uv, depth);
         let terrain_dist = length(terrain_pos);
         if !above_clouds {
             let end_y = eye_y + ray.y * terrain_dist + terrain_dist * terrain_dist * (0.5 / CLOUD_PLANET_RADIUS);
@@ -105,10 +112,8 @@ fn compute(input: ComputeInput) {
         }
     }
 
-    // 4-channel Spatiotemporal Blue Noise (STBN) advancing cleanly once per tile cycle.
-    let stbn_cycle = select(frame.frame_index >> 4u, frame.frame_index >> 2u, stride == 2);
     let stbn = sample_stbn(pixel, stbn_cycle);
-    let base_steps = select(18u, 24u, abs(ray.y) < 0.30);
+    let base_steps = select(24u, 32u, abs(ray.y) < 0.30);
     let steps = select(base_steps, 10u, depth > 0.0 && ray.y < -0.15);
     let clouds = cloud_layers_stbn(cloud_aux_previous, ray, max_dist, steps, stbn.r, stbn.g);
     let need_beams = depth <= 0.0 && clouds_low_active()

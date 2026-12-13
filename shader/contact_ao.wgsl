@@ -33,7 +33,10 @@ fn gtao_bitmask_dir(center: vec3<f32>, toward_eye: vec3<f32>, tangent: vec3<f32>
     let base_off = 1.0 / step_pixels;
     let radius2 = radius * radius;
     let inv_size = 1.0 / size;
-    for (var tap = 0u; tap < steps; tap += 1u) {
+    for (var tap = 0u; tap < GTAO_STEPS; tap += 1u) {
+        if tap >= steps {
+            break;
+        }
         // Sample densely near the receiver so narrow grass blades reliably occlude the ground.
         let t = (f32(tap) + jitter) * inv_steps;
         let sample_uv = uv + step_uv * (t * t * f_steps + base_off);
@@ -41,10 +44,10 @@ fn gtao_bitmask_dir(center: vec3<f32>, toward_eye: vec3<f32>, tangent: vec3<f32>
             break;
         }
         let cell = vec2<i32>(sample_uv * size);
-        let depth = textureLoad(scene_depth, cell, 0);
+        let depth = textureLoad(opaque_depth, cell, 0);
         if depth > 0.0 {
             let sample_center = (vec2<f32>(cell) + 0.5) * inv_size;
-            let separation = view_position(sample_center, depth) - center;
+            let separation = view_position_unjittered(sample_center, depth) - center;
             let squared = dot(separation, separation);
             if squared > 0.0001 && squared < radius2 {
                 let dist = sqrt(squared);
@@ -131,8 +134,8 @@ fn near_contact_shadow(position: vec3<f32>, normal: vec3<f32>, distance: f32,
     }
     let ndc0 = clip0.xyz / clip0.w;
     let ndc1 = clip1.xyz / clip1.w;
-    let origin_screen = vec3(0.5 + ndc0.xy * vec2(0.5, -0.5), ndc0.z);
-    let end_screen = vec3(0.5 + ndc1.xy * vec2(0.5, -0.5), ndc1.z);
+    let origin_screen = vec3(0.5 + (ndc0.xy + frame.jitter) * vec2(0.5, -0.5), ndc0.z);
+    let end_screen = vec3(0.5 + (ndc1.xy + frame.jitter) * vec2(0.5, -0.5), ndc1.z);
     var delta = end_screen - origin_screen;
     let screen_len = length(delta.xy);
     if screen_len <= 1e-5 {
@@ -153,7 +156,7 @@ fn near_contact_shadow(position: vec3<f32>, normal: vec3<f32>, distance: f32,
             break;
         }
         let cell = clamp(vec2<i32>(probe.xy * size), vec2(0), vec2<i32>(size) - 1);
-        let sample_depth = textureLoad(scene_depth, cell, 0);
+        let sample_depth = textureLoad(opaque_depth, cell, 0);
         if sample_depth > probe.z {
             let dz = linear_z(probe.z) - linear_z(sample_depth);
             if dz > min_bias && dz < slab_thickness {
@@ -265,7 +268,7 @@ fn half_distant_shadow(position: vec3<f32>, normal: vec3<f32>, distance: f32,
         var sample_z = 0.0;
         if i < 4u {
             let cell = clamp(vec2<i32>(dithered.xy * size), vec2(0), vec2<i32>(size) - 1);
-            let sd = textureLoad(scene_depth, cell, 0);
+            let sd = textureLoad(opaque_depth, cell, 0);
             if sd > 0.0 {
                 sample_z = linear_z(sd);
             }
@@ -340,7 +343,7 @@ fn macro_valley_ao(center: vec3<f32>, normal: vec3<f32>, distance: f32, uv: vec2
             continue;
         }
         // Reconstruct world-space neighbor position from linear view-space Z.
-        let nbr = view_position(su, 0.001) * (sz * inv_ray_z);
+        let nbr = view_position_unjittered(su, 0.001) * (sz * inv_ray_z);
         let diff = nbr - center;
         let len_sq = dot(diff, diff);
         if len_sq > 1.0 && len_sq < 196.0 {
@@ -360,16 +363,16 @@ fn post(input: PostInput) -> vec4<f32> {
     if frame.dimension != 0 || input.depth <= 0.0 || (contact_ao <= 0.0 && !shadows) {
         return empty;
     }
-    let size = vec2<f32>(textureDimensions(scene_depth));
+    let size = vec2<f32>(textureDimensions(opaque_depth));
     let cell = clamp(vec2<i32>(input.uv * size), vec2(0), vec2<i32>(size) - 1);
     let surface = surface_at(cell);
-    let depth = textureLoad(scene_depth, cell, 0);
+    let depth = textureLoad(opaque_depth, cell, 0);
     if !surface.present || surface_is_lava(u32(surface.data)) || depth <= 0.0 {
         return empty;
     }
 
     let uv = (vec2<f32>(cell) + 0.5) / size;
-    let center = view_position(uv, depth);
+    let center = view_position_unjittered(uv, depth);
     let distance = length(center);
     if distance < 0.05 {
         return empty;
@@ -408,7 +411,10 @@ fn post(input: PostInput) -> vec4<f32> {
         var open_sum = 0.0;
         var sss_sum = 0.0;
         var bent = vec3(0.0);
-        for (var slice = 0u; slice < slices; slice += 1u) {
+        for (var slice = 0u; slice < GTAO_SLICES; slice += 1u) {
+            if slice >= slices {
+                break;
+            }
             let angle = (f32(slice) + jitter) * PI / f32(slices);
             let tangent = right * cos(angle) + up * sin(angle);
             let axis = cross(toward_eye, tangent);

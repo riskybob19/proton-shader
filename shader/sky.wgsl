@@ -69,7 +69,7 @@ fn sky(input: SkyInput) -> vec4<f32> {
         if cloud_a > 0.001 && ray.y > -0.05 {
             bg_sky += sky_celestial_atmo(ray, atmo_sample);
         }
-        if rainbows && frame.wetness > 0.0 && below_fade < 0.999 {
+        if rainbows && max(rain_wet(), rain_fog()) > 0.001 && below_fade < 0.999 {
             let cell = clamp(vec2<i32>(cloud_map_texel(ray)), vec2(0), vec2(i32(ENV_WIDTH) - 1, i32(ENV_HEIGHT) - 1));
             let cloud_distance = textureLoad(cloud_aux, cell, 0).r;
             let visible_distance = mix(cloud_distance, 2600.0, smoothstep(0.90, 1.0, cloud_a));

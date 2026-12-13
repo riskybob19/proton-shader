@@ -74,7 +74,7 @@ fn nubis_uprez_density_weather_stoch(world: vec3<f32>, altitude: f32, dim_profil
     let macro_b = 0.56 * n_main.r + 0.44 * n_main.g;
     let macro_w = 0.46 * n_main.b + 0.54 * n_main.a;
 
-    let d_scale = mix(nubis_density_scale(weather, h, dim_profile), 0.55, is_mid_deck * 0.85);
+    let d_scale = mix(nubis_density_scale(weather, h, dim_profile), 0.68, is_mid_deck * 0.85);
     let base_shred = 1.0 - smoothstep(0.02, 0.14, h);
     let eff_detail = clamp(
         mix(detail_type * 0.62, detail_type, max(stratus_local, is_mid_deck)) + 0.22 * base_shred,
@@ -91,7 +91,7 @@ fn nubis_uprez_density_weather_stoch(world: vec3<f32>, altitude: f32, dim_profil
     let nubis_raw = cloud_remap(macro_n, clamp(1.0 - dim_profile * 1.15, 0.06, 0.92), 1.0, 0.0, 1.0) * cov_atten;
     let soft_base = max(0.0, dim_profile - (1.0 - macro_n) * mix(0.46, 0.24, is_mid_deck));
     // Gently stabilize very dense storm cores so thunderheads stay cohesive rather than popcorn-split.
-    let core_cohesion = smoothstep(0.62, 0.92, dim_profile) * (0.20 + 0.30 * max(precip, frame.rain));
+    let core_cohesion = smoothstep(0.62, 0.92, dim_profile) * (0.20 + 0.30 * max(precip, rain_cloud()));
     var d = mix(mix(nubis_raw, soft_base, core_cohesion), soft_base, sheet_w);
     if d <= 0.001 {
         return 0.0;
@@ -100,7 +100,7 @@ fn nubis_uprez_density_weather_stoch(world: vec3<f32>, altitude: f32, dim_profil
     // Stage 2: Curl-warped multi-scale 3D Worley fBm Cauliflower Floret Erosion (~27 m + ~13 m)
     // ACTIVE RIGHT AT THE OUTER SILHOUETTE so every macro turret breaks into fractal cauliflower!
     let torn = cloud_linear(0.66, 0.9, weather_wind()) * (1.0 - stratus_local);
-    if fine_lod > 0.02 && is_mid_deck < 0.85 {
+    if fine_lod > 0.02 {
         let fine_pos = vec3(warped_xz.x, altitude - updraft_y, warped_xz.y) + drift3;
         let fine_xz = CLOUD_ROTATION * fine_pos.xz;
         let curl_warp = (n_main.bag - vec3(0.45)) * 25.0;
@@ -120,7 +120,7 @@ fn nubis_uprez_density_weather_stoch(world: vec3<f32>, altitude: f32, dim_profil
 
         let crown_erode = 0.84 + 0.28 * smoothstep(0.22, 0.92, h) * (1.0 - stratus_local);
         let erode_amp = mix(0.42 * (1.0 + 0.14 * torn) * crown_erode, 0.22, stratus_local * stratus_local)
-            * fine_lod * (1.0 - 0.78 * is_mid_deck);
+            * fine_lod * mix(1.0, 0.72, is_mid_deck);
         // Smooth multiplicative subtraction at the edge (preserves soft wisps without binary stipple!).
         let rim_w = mix(0.45, 1.0, smoothstep(0.65, 0.08, d));
         d = max(0.0, d - (1.0 - detail_n) * erode_amp * rim_w);
@@ -133,7 +133,7 @@ fn nubis_uprez_density_weather_stoch(world: vec3<f32>, altitude: f32, dim_profil
     // light penetrates 15-35 m through outer cotton puffs with zero raymarch contour ringing.
     let tower_crisp = smoothstep(0.45, 0.85, ctype) * (1.0 - smoothstep(0.75, 0.96, h));
     let edge_low = mix(vec2(0.55, 1.15), vec2(0.45, 0.90), stratus_local * stratus_local);
-    let edge = mix(edge_low, vec2(0.32, 0.68), is_mid_deck * 0.96)
+    let edge = mix(edge_low, vec2(0.52, 0.96), is_mid_deck * 0.96)
         * (0.76 + 0.24 * smoothstep(0.25, 0.95, d_scale))
         * (1.0 + 0.15 * tower_crisp - 0.14 * precip * (1.0 - smoothstep(0.0, 0.25, h)));
     let crown_soft = 1.0 - 0.18 * smoothstep(0.80, 1.0, h);
@@ -208,7 +208,10 @@ fn layer_optical_depth(aux_tex: texture_2d<f32>, wm_meta: vec4<f32>, origin: vec
         let taps = min(count, 4u);
         var depth = 0.0;
         let j_scale = 0.84 + 0.32 * jitter;
-        for (var i = 0u; i < taps; i += 1u) {
+        for (var i = 0u; i < 4u; i += 1u) {
+            if i >= taps {
+                break;
+            }
             let sample_rel = origin + sun_dir * (dists[i] * j_scale);
             let sample_world = frame.camera_position + sample_rel;
             let radial_alt = cloud_radial_height(sample_world.y, sample_rel.xz);
@@ -225,7 +228,10 @@ fn layer_optical_depth(aux_tex: texture_2d<f32>, wm_meta: vec4<f32>, origin: vec
     var step_length = 0.1 * thickness / f32(count);
     var position = origin;
     var depth = 0.0;
-    for (var i = 0u; i < count; i += 1u) {
+    for (var i = 0u; i < 8u; i += 1u) {
+        if i >= count {
+            break;
+        }
         step_length *= 2.0;
         let sample_rel = position + step_length * jitter * direction;
         depth += blocky_density(frame.camera_position + sample_rel, layer.kind) * step_length;
@@ -264,7 +270,7 @@ fn cloud_phase_mie(cosine: f32, droplet_d: f32) -> f32 {
 fn cloud_altitude_sun(base_sun: vec3<f32>, altitude_m: f32) -> vec3<f32> {
     let sun_y = frame.sun_direction.y;
     let twilight_window = smoothstep(-0.11, -0.02, sun_y) * (1.0 - smoothstep(0.05, 0.18, sun_y))
-        * (1.0 - 0.80 * frame.rain);
+        * (1.0 - 0.80 * rain_light());
     if twilight_window <= 0.001 {
         return base_sun;
     }
@@ -452,7 +458,7 @@ fn cloud_scattering(density: f32, depths: vec3<f32>, transmission: f32, cosine: 
     phase0: f32, bounced_light: f32, height: f32, storm_weight: f32,
     dim_profile: f32, local_precip: f32, local_ext: f32, layer: CloudLayerSettings) -> vec3<f32> {
     let extinction = max(local_ext, 1e-4);
-    let absorb = clamp(max(local_precip * 0.72, frame.rain * 0.48), 0.0, 1.0);
+    let absorb = clamp(max(local_precip * 0.72, rain_cloud() * 0.48), 0.0, 1.0);
     let albedo_s = mix(1.0, 0.82, absorb);
     // Pure water clouds (albedo ~ 0.99999) hold luminous cool silver-blue shadows on sunny days;
     // only heavy rain/storm precipitation cores drop toward brooding slate-gray.
@@ -543,9 +549,10 @@ fn cloud_aerial(color: vec3<f32>, transmittance: f32, ray: vec3<f32>, distance: 
     let ozone_beta = vec3(0.000018, 0.000032, 0.000004) * twilight;
     let clear_beta = rayleigh_beta + mie_beta + ozone_beta;
     let rain_beta = vec3(0.00044);
-    var air = exp(-distance * scale * mix(clear_beta, rain_beta, frame.rain));
-    air = mix(air, vec3(air.x), 0.78 * frame.rain);
-    let rain_sky = mix(haze, sky_ambient_irradiance() / TAU, frame.rain * 0.92);
+    let r_fog = rain_fog();
+    var air = exp(-distance * scale * mix(clear_beta, rain_beta, r_fog));
+    air = mix(air, vec3(air.x), 0.78 * r_fog);
+    let rain_sky = mix(haze, sky_ambient_irradiance() / TAU, r_fog * 0.92);
     return mix(rain_sky * (1.0 - transmittance), color, air);
 }
 
@@ -605,18 +612,20 @@ fn nubis_layer_march(aux_tex: texture_2d<f32>, ray: vec3<f32>, limit: f32, steps
     let light = frame.light_direction;
     let cosine = clamp(dot(ray, light), -1.0, 1.0);
 
-    let droplet_d = mix(9.5, 20.0, clamp(frame.rain * 0.75 + layer.stratus * 0.35, 0.0, 1.0));
+    let r_cloud = rain_cloud();
+    let r_light = rain_light();
+    let droplet_d = mix(9.5, 20.0, clamp(r_cloud * 0.75 + layer.stratus * 0.35, 0.0, 1.0));
     let phase0 = cloud_phase_mie(cosine, droplet_d);
     let gnd_alb = regional_ground_albedo();
     let gnd_luma = dot(gnd_alb, frame.luminance);
     let bounced = mix(0.28, 1.15, clamp(gnd_luma * 1.35, 0.0, 1.0)) * max(0.0, light.y) / PI;
-    let storm_weight = clamp(layer.stratus * 0.55 + frame.rain * 0.65 + effective_thunder() * 0.35, 0.0, 1.0);
+    let storm_weight = clamp(layer.stratus * 0.55 + r_cloud * 0.65 + effective_thunder() * 0.35, 0.0, 1.0);
 
     // Per-altitude curved-Earth sunset alpenglow endpoints & localized 3D lightning source.
     let sun_bot = cloud_altitude_sun(sun, layer.bounds.x + 35.0);
     let sun_top = cloud_altitude_sun(sun, layer.bounds.y - 45.0);
     let twilight_chroma = smoothstep(-0.08, 0.02, frame.sun_direction.y)
-        * (1.0 - smoothstep(0.06, 0.24, frame.sun_direction.y)) * (1.0 - 0.80 * frame.rain);
+        * (1.0 - smoothstep(0.06, 0.24, frame.sun_direction.y)) * (1.0 - 0.80 * r_light);
     let flash_val = storm_flash();
     let bolt_pos = storm_flash_pos();
 
@@ -653,7 +662,11 @@ fn nubis_layer_march(aux_tex: texture_2d<f32>, ray: vec3<f32>, limit: f32, steps
     var surface_refines = 4u;
     var prev_empty_t = 0.0;
     var t = 0.0;
-    for (var i = 0u; i < max_steps && t < travel && result.transmittance > MIN_TRANSMITTANCE; i += 1u) {
+    const MAX_RAY_STEPS: u32 = 80u;
+    for (var i = 0u; i < MAX_RAY_STEPS; i += 1u) {
+        if i >= max_steps || t >= travel || result.transmittance <= MIN_TRANSMITTANCE {
+            break;
+        }
         if has_gap && !jumped_gap && (start + t) >= gap_start {
             jumped_gap = true;
             t = gap_end - start;
@@ -687,7 +700,7 @@ fn nubis_layer_march(aux_tex: texture_2d<f32>, ray: vec3<f32>, limit: f32, steps
         var dim_profile = 0.5;
         var local_h = 0.5;
         var nvdf_sun_vis = -1.0;
-        var local_precip = frame.rain * 0.5;
+        var local_precip = rain_cloud() * 0.5;
         var local_ext = layer.extinction;
         var local_storm = storm_weight;
 
@@ -880,7 +893,7 @@ fn nubis_layer_march(aux_tex: texture_2d<f32>, ray: vec3<f32>, limit: f32, steps
     let sun_y = frame.sun_direction.y;
     let sun_cos = clamp(dot(ray, frame.sun_direction), -1.0, 1.0);
     let sunset_band = smoothstep(-0.09, 0.04, sun_y) * (1.0 - smoothstep(0.06, 0.24, sun_y))
-        * (1.0 - 0.85 * frame.rain) * (1.0 - 0.55 * layer.stratus);
+        * (1.0 - 0.85 * rain_light()) * (1.0 - 0.55 * layer.stratus);
     let sc_h = max(sun_cos * 0.5 + 0.5, 0.0);
     let under_lit = vec3(1.18, 0.56, 0.34) * (sunset_band * (0.20 + 0.45 * (sc_h * sc_h))
         * (1.0 - result.transmittance) * 0.28);
@@ -1044,7 +1057,7 @@ fn cirrus_ice_phase(cosine: f32, ray: vec3<f32>, halo_purity: f32) -> vec3<f32> 
     let xd = d_dog * dog_inv_w;
     let sundog = exp(-0.5 * xd * xd) * el_band * parhelion_el * vec3(1.25, 1.02, 0.84);
 
-    let sun_ok = smoothstep(-0.02, 0.08, frame.sun_direction.y) * (1.0 - 0.85 * frame.rain);
+    let sun_ok = smoothstep(-0.02, 0.08, frame.sun_direction.y) * (1.0 - 0.85 * rain_light());
     return continuum + (halo22 * 0.24 + sundog * 0.34) * (halo_purity * sun_ok);
 }
 
@@ -1053,7 +1066,7 @@ fn cirrus_weather_params() -> vec3<f32> {
     let temperature = cloud_weather().x;
     let cover_scale = cloud_cover / 0.55;
     let dry_rh = humidity + max(cloud_cover - 0.55, 0.0) * 0.25;
-    let clear_gate = smoothstep(0.24, 0.38, dry_rh) * (1.0 - 0.88 * frame.rain) * (1.0 - 0.70 * effective_thunder());
+    let clear_gate = smoothstep(0.24, 0.38, dry_rh) * (1.0 - 0.88 * rain_cloud()) * (1.0 - 0.70 * effective_thunder());
     let cirrus = cover_scale * 0.44 * (0.62 - 0.38 * cloud_square(cloud_linear(0.5, 0.9, temperature))
         + 0.38 * (1.0 - cloud_linear(0.0, 0.2, temperature))) * (1.0 - 0.42 * cloud_linear(0.5, 0.78, humidity)) * clear_gate;
     let patches = 0.78 * cover_scale * clear_gate * ease_out((1.0 - 0.3 * cloud_linear(0.5, 1.0, temperature))
@@ -1087,8 +1100,8 @@ fn cloud_sheet(aux_tex: texture_2d<f32>, ray: vec3<f32>, distance: f32, ambient:
     // High-altitude Earth-curvature twilight alpenglow (9-12 km ice crystals stay bathed in
     // warm amber/coral/magenta sunlight after lower clouds drop into Earth's shadow).
     let sun_y = frame.sun_direction.y;
-    let golden = smoothstep(-0.08, 0.02, sun_y) * (1.0 - smoothstep(0.05, 0.22, sun_y)) * (1.0 - 0.85 * frame.rain);
-    let afterglow = smoothstep(-0.085, -0.02, sun_y) * (1.0 - smoothstep(-0.01, 0.07, sun_y)) * (1.0 - 0.85 * frame.rain);
+    let golden = smoothstep(-0.08, 0.02, sun_y) * (1.0 - smoothstep(0.05, 0.22, sun_y)) * (1.0 - 0.85 * rain_light());
+    let afterglow = smoothstep(-0.085, -0.02, sun_y) * (1.0 - smoothstep(-0.01, 0.07, sun_y)) * (1.0 - 0.85 * rain_light());
     let cirrus_sun_tint = mix(vec3(1.0), vec3(1.24, 0.78, 0.54), golden * 0.65)
         + vec3(0.42, 0.14, 0.22) * (afterglow * 0.45);
     let cirrus_amb_tint = mix(vec3(0.94, 0.98, 1.06), vec3(0.74, 0.80, 1.18), golden * 0.45 + afterglow * 0.65);
@@ -1165,7 +1178,7 @@ fn cloud_sheet(aux_tex: texture_2d<f32>, ray: vec3<f32>, distance: f32, ambient:
 // illuminated by the sub-horizon sun during nautical twilight (-16 deg to -3.5 deg solar elevation).
 fn noctilucent_sheet(ray: vec3<f32>, distance: f32) -> CloudResult {
     let sun_dep = -frame.sun_direction.y;
-    let twilight = smoothstep(0.05, 0.13, sun_dep) * (1.0 - smoothstep(0.18, 0.28, sun_dep)) * (1.0 - frame.rain);
+    let twilight = smoothstep(0.05, 0.13, sun_dep) * (1.0 - smoothstep(0.18, 0.28, sun_dep)) * (1.0 - rain_cloud());
     if twilight < 0.001 || ray.y <= 0.015 || (frame.moon_phase & 1u) == 0u {
         return clear_cloud();
     }
@@ -1217,7 +1230,7 @@ fn clouds_low_active() -> bool {
     if !volumetric_clouds || cloud_cover <= 0.0 {
         return false;
     }
-    if blocky_clouds || frame.rain > 0.001 || effective_thunder() > 0.001 {
+    if blocky_clouds || rain_cloud() > 0.001 || effective_thunder() > 0.001 {
         return true;
     }
     return cumulus_coverage_range(cumulus_stratus() * 0.55).y > 0.001
@@ -1267,7 +1280,7 @@ fn cloud_layers_impl(aux_tex: texture_2d<f32>, ray: vec3<f32>, distance: f32, st
     // penetration depth into sunlit cauliflower puffs (fluffy translucent 3D depth with zero
     // 1-step Play-Doh plaster shells or contour ringing) while thick cores reach 99.9% opacity.
     let extinction = mix(0.19, 0.32, smoothstep(0.0, 0.3, abs(frame.sun_direction.y)))
-        * (1.0 - 0.18 * frame.rain)
+        * (1.0 - 0.18 * rain_cloud())
         * (1.0 - 0.22 * cloud_linear(0.8, 1.0, cover.y * (1.0 - stratus))) * (1.0 - 0.30 * stratus);
     var result = clear_cloud();
     if clouds_low_active() {
@@ -1300,7 +1313,7 @@ fn cloud_sunbeams(aux_tex: texture_2d<f32>, ray: vec3<f32>, jitter: f32) -> vec3
     }
     let stratus = cumulus_stratus();
     let humidity = cloud_weather().y;
-    let base_virga = clamp(frame.rain * 0.90 + effective_thunder() * 0.45
+    let base_virga = clamp(rain_cloud() * 0.90 + effective_thunder() * 0.45
         + smoothstep(0.58, 0.92, stratus) * smoothstep(0.65, 0.92, humidity) * 0.35, 0.0, 1.0);
     let sun_ok = frame.light_direction.y >= 0.055;
     let wm_meta = weather_map_read_meta(aux_tex);
@@ -1366,10 +1379,11 @@ fn cloud_sunbeams(aux_tex: texture_2d<f32>, ray: vec3<f32>, jitter: f32) -> vec3
         let cloud_contrast = smoothstep(0.03, 0.28, shadow_sum);
         if cloud_contrast > 0.001 {
             let phase = 0.55 * hg_phase(cos_vl, 0.72) + 0.35 * hg_phase(cos_vl, 0.22) + 0.012;
-            let mist = mix(0.60, 1.45, clamp(humidity * 0.65 + 0.50 * stratus + 0.35 * frame.rain, 0.0, 1.0))
+            let clearing_shafts = clamp(rain_fog() - rain_light(), 0.0, 1.0);
+            let mist = mix(0.60, 1.45, clamp(humidity * 0.65 + 0.50 * stratus + 0.35 * rain_fog() + 0.45 * clearing_shafts, 0.0, 1.0))
                 * (1.0 - 0.50 * effective_thunder());
             let beam_fade = smoothstep(0.80, 0.50, ray.y);
-            let beam_color = mix(direct_atmosphere_light(), vec3(0.88, 0.93, 1.0) * dot(direct_atmosphere_light(), frame.luminance), 0.25 * frame.rain);
+            let beam_color = mix(direct_atmosphere_light(), vec3(0.88, 0.93, 1.0) * dot(direct_atmosphere_light(), frame.luminance), 0.25 * rain_light());
             total += beam_color * (illumination * 0.24 * phase * mist * cloud_mask * cloud_contrast * beam_fade);
         }
     }

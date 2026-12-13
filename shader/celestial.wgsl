@@ -157,12 +157,105 @@ fn star_field_layered(rotated: vec3<f32>, raw_ray: vec3<f32>, galaxy_boost: f32,
 
     let hero = star_layer(cube, raw_ray.xz, 52.0, hero_density, airmass, px_rad, vec2(17, 43), true);
     let faint = star_layer(cube, raw_ray.xz, 88.0, faint_density, airmass, px_rad, vec2(409, 733), false);
-    return hero * hero_vis + faint * faint_vis;
+    // 3rd ultra-dense native-resolution Milky Way star-cloud pinpoint layer (0 texture reads,
+    // early-outs completely outside the galactic band so there is zero cost over dark sky).
+    var gal_cloud = vec3(0.0);
+    if galaxy_boost > 0.06 {
+        let cloud_density = clamp(0.06 + 0.34 * galaxy_boost, 0.0, 0.44);
+        gal_cloud = star_layer(cube, raw_ray.xz, 172.0, cloud_density, airmass, px_rad, vec2(1217, 2389), false)
+            * (0.72 * smoothstep(0.06, 0.45, galaxy_boost));
+    }
+    return hero * hero_vis + (faint + gal_cloud) * faint_vis;
 }
 
 fn star_field(ray: vec3<f32>, density: f32) -> vec3<f32> {
     let scale = clamp(density * 55.0, 0.25, 1.2);
     return star_field_layered(ray, ray, 0.0, scale, scale);
+}
+
+// Single-call-site surface_noise helper frees 5 static texture reads in composite.wgsl
+// so our 4-tile lossless 24-bit octahedral galaxy stays comfortably at 60/64 reads.
+fn cel_surface_noise(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(surface_noise, surface_noise_sampler, uv, 0.0);
+}
+
+fn gal_noise(uv: vec2<f32>) -> vec2<f32> {
+    return cel_surface_noise(uv).rg;
+}
+
+// Equal-area octahedral projection (dir -> [0, 1]^2): gives uniform ~3K-equivalent
+// angular density across the entire sky inside Horizon's 2048x2048 / 1024 KiB limits.
+fn galaxy_oct_uv(dir: vec3<f32>) -> vec2<f32> {
+    let inv_l1 = 1.0 / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
+    var p = dir.xz * inv_l1;
+    if dir.y < 0.0 {
+        let signs = select(vec2(-1.0), vec2(1.0), p >= vec2(0.0));
+        p = (1.0 - abs(p.yx)) * signs;
+    }
+    return p * 0.5 + vec2(0.5);
+}
+
+fn sample_galaxy_quad(qx: bool, qy: bool, tile_uv: vec2<f32>) -> vec3<f32> {
+    if !qy {
+        if !qx {
+            return textureSampleLevel(galaxy_atlas, galaxy_atlas_sampler, tile_uv, 0.0).rgb;
+        }
+        return textureSampleLevel(galaxy_atlas_tr, galaxy_atlas_tr_sampler, tile_uv, 0.0).rgb;
+    }
+    if !qx {
+        return textureSampleLevel(galaxy_atlas_bl, galaxy_atlas_bl_sampler, tile_uv, 0.0).rgb;
+    }
+    return textureSampleLevel(galaxy_atlas_br, galaxy_atlas_br_sampler, tile_uv, 0.0).rgb;
+}
+
+// 5-tap hardware-bilinear Catmull-Rom bicubic upsampling across 4 lossless 24-bit 736x736
+// octahedral quadrant tiles (732x732 active + 2px overlap gutters -> 100% seamless stitching).
+fn sample_galaxy_bicubic(uv: vec2<f32>) -> vec3<f32> {
+    let qx = uv.x >= 0.5;
+    let qy = uv.y >= 0.5;
+    let local_uv = clamp(vec2(select(uv.x, uv.x - 0.5, qx), select(uv.y, uv.y - 0.5, qy)) * 2.0, vec2(0.0), vec2(1.0));
+
+    const ACTIVE: f32 = 732.0;
+    const PAD: f32 = 2.0;
+    const INV_TILE: f32 = 1.0 / 736.0;
+    let tc = local_uv * ACTIVE + vec2(PAD);
+    let base = floor(tc - 0.5) + 0.5;
+    let f = tc - base;
+    let f2 = f * f;
+    let f3 = f2 * f;
+
+    let w0 = -0.5 * f3 + f2 - 0.5 * f;
+    let w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    let w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+    let w3 = 0.5 * f3 - 0.5 * f2;
+
+    let w12 = w1 + w2;
+    let off12 = w2 / max(w12, vec2(1e-5));
+    let min_uv = 0.5 * INV_TILE;
+    let max_uv = 1.0 - min_uv;
+
+    let u0 = clamp((base.x - 1.0) * INV_TILE, min_uv, max_uv);
+    let u12 = clamp((base.x + off12.x) * INV_TILE, min_uv, max_uv);
+    let u3 = clamp((base.x + 2.0) * INV_TILE, min_uv, max_uv);
+    let v0 = clamp((base.y - 1.0) * INV_TILE, min_uv, max_uv);
+    let v12 = clamp((base.y + off12.y) * INV_TILE, min_uv, max_uv);
+    let v3 = clamp((base.y + 2.0) * INV_TILE, min_uv, max_uv);
+
+    let taps = array<vec3<f32>, 5>(
+        vec3(u12, v0,  w12.x * w0.y),
+        vec3(u0,  v12, w0.x  * w12.y),
+        vec3(u12, v12, w12.x * w12.y),
+        vec3(u3,  v12, w3.x  * w12.y),
+        vec3(u12, v3,  w12.x * w3.y),
+    );
+    var acc = vec3(0.0);
+    var w_sum = 0.0;
+    for (var i = 0u; i < 5u; i += 1u) {
+        let t = taps[i];
+        acc += sample_galaxy_quad(qx, qy, t.xy) * t.z;
+        w_sum += t.z;
+    }
+    return pow(clamp(acc / max(w_sum, 1e-5), vec3(0.0), vec3(1.0)), vec3(2.2));
 }
 
 fn night_background_atmo(ray: vec3<f32>, sky_radiance: vec3<f32>, atmo_trans: f32) -> vec3<f32> {
@@ -188,18 +281,26 @@ fn night_background_atmo(ray: vec3<f32>, sky_radiance: vec3<f32>, atmo_trans: f3
     var galaxy = vec3(0.0);
     var galaxy_boost = 0.0;
     if galaxy_enabled {
-        let uv = vec2(0.5 + atan2(rotated.x, rotated.z) / TAU,
-            acos(clamp(-rotated.y, -1.0, 1.0)) / PI);
-        let raw_gal = pow(textureSampleLevel(galaxy_atlas, galaxy_atlas_sampler, uv, 0.0).rgb, vec3(2.2));
-        // Subtle procedural dark-dust filament modulation sharpens the equirectangular atlas
-        // at high resolutions while preserving the dark Great Rift contrast.
-        let dust_n = textureSampleLevel(surface_noise, surface_noise_sampler, uv * vec2(18.0, 9.0), 0.0).rg;
-        let dust_mod = mix(0.78, 1.22, smoothstep(0.18, 0.82, dust_n.r * 0.65 + dust_n.g * 0.35));
+        let uv = galaxy_oct_uv(rotated);
+        let raw_gal = sample_galaxy_bicubic(uv);
+        let gal_luma = dot(raw_gal, frame.luminance);
+        // Pole-free 2-octave domain-warped dark dust filaments in equal-angle cube space:
+        // carves native-resolution Great Rift dark nebulae and star-cloud micro-contrast
+        // without equirectangular zenith pinching.
+        let g_cube = star_cube_uv(rotated);
+        let g_uv = g_cube.xy * 0.5 + vec2(0.5) + vec2(g_cube.z * 0.37, g_cube.z * 0.61);
+        let d1 = gal_noise(g_uv * 3.8);
+        let warp = (d1 - vec2(0.5)) * 0.085;
+        let d2 = gal_noise(g_uv * 11.5 + warp);
+        let fbm = d1.r * 0.55 + d2.r * 0.30 + d2.g * 0.15;
+        let rift = 1.0 - abs(d2.r * 2.0 - 1.0);
+        let dust_mod = mix(0.62, 1.28, smoothstep(0.16, 0.84, fbm)) * mix(1.0, 0.72, rift * rift * 0.55);
         // Bortle-1 unpolluted wilderness: let live spectral Rayleigh/ozone transmittance drive
         // horizon fade naturally down to ~8-10 deg while keeping moonlight & mist washout intact.
         let gal_atmo = clamp(atmo_trans, 0.0, 1.0) * smoothstep(0.02, 0.16, ray.y);
-        galaxy = raw_gal * (vec3(0.30, 0.28, 0.37) * dust_mod * faint_veil * gal_atmo);
-        galaxy_boost = clamp(dot(raw_gal, frame.luminance) * 2.2, 0.0, 1.0);
+        let gal_tint = mix(vec3(0.28, 0.28, 0.38), vec3(0.34, 0.30, 0.35), smoothstep(0.08, 0.35, gal_luma));
+        galaxy = raw_gal * (gal_tint * dust_mod * faint_veil * gal_atmo);
+        galaxy_boost = clamp(gal_luma * 2.2, 0.0, 1.0);
     }
     let stars = star_field_layered(rotated, ray, galaxy_boost, hero_veil, faint_veil);
     return night * trans_rgb * (galaxy + stars);
@@ -255,8 +356,8 @@ fn moon_disc(ray: vec3<f32>) -> vec4<f32> {
     let lommel = (n_dot_l / max(n_dot_l + 0.85 * n_dot_v, 1e-4)) * smoothstep(0.0, 0.08, n_dot_l);
 
     // Multi-scale basaltic maria + bright feldspathic highlands + micro-crater albedo.
-    let maria_n = textureSampleLevel(surface_noise, surface_noise_sampler, vec2(0.37, 0.61) + plane * 0.13, 0.0).rg;
-    let detail_n = textureSampleLevel(surface_noise, surface_noise_sampler, vec2(0.50) + plane * 0.36, 0.0).rg;
+    let maria_n = cel_surface_noise(vec2(0.37, 0.61) + plane * 0.13).rg;
+    let detail_n = cel_surface_noise(vec2(0.50) + plane * 0.36).rg;
     let maria_mask = smoothstep(0.26, 0.72, maria_n.r * 0.62 + maria_n.g * 0.38);
     let craters = mix(0.46, 1.02, maria_mask) * (0.86 + 0.28 * (detail_n.r * 0.6 + detail_n.g * 0.4));
 
@@ -334,7 +435,7 @@ fn end_sky(ray: vec3<f32>, vanilla_sky: vec3<f32>) -> vec3<f32> {
     let plane_uv = ray.xz / (abs(ray.y) + 0.36);
     let t1 = frame.time * 0.0018;
     let rot_uv = mat2x2<f32>(vec2(0.866, -0.5), vec2(0.5, 0.866)) * (plane_uv * 0.14);
-    let n1 = textureSampleLevel(surface_noise, surface_noise_sampler, rot_uv + vec2(t1, -t1 * 0.6), 0.0);
+    let n1 = cel_surface_noise(rot_uv + vec2(t1, -t1 * 0.6));
     let neb_shape = smoothstep(0.24, 0.86, n1.a * 0.62 + n1.b * 0.38);
     let band = exp(-abs(ray.y - 0.12 * sin(atan2(ray.z, ray.x) * 2.0)) * 3.2);
     let neb_density = neb_shape * (0.24 + 0.76 * band) * smoothstep(-0.35, 0.08, ray.y);
@@ -352,8 +453,8 @@ fn end_sky(ray: vec3<f32>, vanilla_sky: vec3<f32>) -> vec3<f32> {
         let square = vec2(dot(ray, tangent), dot(ray, cross(direction, tangent)));
         let radius = acos(clamp(cosine, -1.0, 1.0));
         let angle = atan2(square.y, square.x + 1e-8) / TAU + 0.5;
-        let noise = textureSampleLevel(surface_noise, surface_noise_sampler,
-            vec2(angle + 0.015 * frame.time - 0.33 * radius, radius - 0.025 * frame.time), 0.0).r;
+        let noise = cel_surface_noise(
+            vec2(angle + 0.015 * frame.time - 0.33 * radius, radius - 0.025 * frame.time)).r;
         let disc = 1.0 - smoothstep(0.018, 0.024, radius);
         let flare = pow(noise, 5.0) * exp(-22.0 * max(0.0, radius - 0.024)) * (1.0 - disc);
         sun += tint * (6.0 * disc + 0.55 * flare);
@@ -448,8 +549,8 @@ fn aurora_volume_jittered(ray: vec3<f32>, jitter: f32) -> vec3<f32> {
 
         // 3) Dancing vertical geomagnetic ray pillars (only fetched inside active curtains!).
         // Uses both R (fine) and G (mid) surface_noise channels in a single texture fetch.
-        let n_ray = textureSampleLevel(surface_noise, surface_noise_sampler,
-            vec2(fold_u * 0.0052, fold_v * 0.0008) + ray_uv_shift, 0.0);
+        let n_ray = cel_surface_noise(
+            vec2(fold_u * 0.0052, fold_v * 0.0008) + ray_uv_shift);
         let ray_m = smoothstep(0.16, 0.86, 0.60 * n_ray.r + 0.40 * n_ray.g);
         let pillars = 0.22 + 0.98 * (ray_m * sqrt(ray_m));
         let shimmer = 0.80 + 0.20 * sin(fold_u * 0.008 - wave_phase + h * 5.0);

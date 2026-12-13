@@ -15,13 +15,13 @@ fn compute(input: ComputeInput) {
 
     let tile = vec2<i32>(input.cell.xy);
     let cw = cloud_weather();
-    let weather_key = frame.rain + 0.5 * effective_thunder() + 1.5 * frame.sun_direction.y + 2.0 * cw.x + 2.0 * cw.y;
+    let weather_key = rain_cloud() + 0.5 * effective_thunder() + 1.5 * frame.sun_direction.y + 2.0 * cw.x + 2.0 * cw.y;
     let prev_meta = nvdf_read_meta(cloud_aux_previous);
     let refresh_ttl = textureLoad(cloud_aux_previous, NVDF_REFRESH_PIXEL, 0).x;
     let motion_len = length(frame.camera_motion);
     let teleport = motion_len >= 4.0;
     let cold_start = !cloud_history || prev_meta.w < 0.5;
-    let refreshing = refresh_ttl > 0.5 || (prev_meta.w > 0.5 && abs(prev_meta.z - weather_key) >= 0.015);
+    let refreshing = refresh_ttl > 0.5 || (prev_meta.w > 0.5 && abs(prev_meta.z - weather_key) >= 0.35);
     let fast_mode = cold_start || refreshing || motion_len >= 1.2 || frame.delta_time >= 0.15;
 
     var pixel: vec2<i32>;

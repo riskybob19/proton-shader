@@ -329,7 +329,7 @@ fn compute(input: ComputeInput) {
     let pixel = vec2<i32>(input.cell.xy);
     let cw = cloud_weather();
     let cycle = weather_cycle();
-    let weather_key = frame.rain + 0.5 * effective_thunder() + 1.5 * frame.sun_direction.y
+    let weather_key = rain_cloud() + 0.5 * effective_thunder() + 1.5 * frame.sun_direction.y
         + 2.0 * cw.x + 2.0 * cw.y + 0.4 * weather_wind() + 0.25 * sin(cycle) + 0.25 * cos(cycle);
 
     // Region C: 64x16x64 3D NVDF + SDF + Voxel Sun Grid ([0..1024, 768..832)).
@@ -391,7 +391,7 @@ fn compute(input: ComputeInput) {
             let prev_meta = nvdf_read_meta(cloud_aux_previous);
             let prev_ttl = textureLoad(cloud_aux_previous, NVDF_REFRESH_PIXEL, 0).x;
             let jump = length(frame.camera_motion) >= 4.0
-                || (prev_meta.w > 0.5 && abs(prev_meta.z - weather_key) >= 0.015)
+                || (prev_meta.w > 0.5 && abs(prev_meta.z - weather_key) >= 0.35)
                 || frame.delta_time >= 0.50;
             let next_ttl = select(max(prev_ttl - 1.0, 0.0), 16.0, jump);
             textureStore(cloud_aux, pixel, vec4(next_ttl, 0.0, 0.0, 1.0));

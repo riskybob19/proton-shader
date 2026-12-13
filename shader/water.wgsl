@@ -511,7 +511,7 @@ fn water_refracted_sample(input: MaterialInput, pixel: vec2<i32>, size: vec2<i32
         let below = dot(view_normal, water_view - position);
         let behind = water_view.z - position.z;
         let gap = abs(position.z - bottom.z);
-        let coverage = smoothstep(0.015, 0.16, min(below, behind));
+        let coverage = smoothstep(-0.08, 0.28, min(below, behind));
         let continuity = 1.0 - smoothstep(0.4 * depth_limit, depth_limit, gap);
         let kernel = select(1.0 - blend, blend, cell == vec2(1));
         let weight = kernel.x * kernel.y * coverage * continuity;
@@ -708,8 +708,9 @@ fn reflection_from_scene(input: MaterialInput, ray: vec3<f32>, view_ray: vec3<f3
     var prev_behind = false;
     var prev_dz = -1.0;
 
-    for (var step = 0u; step < total_steps; step += 1u) {
-        if s_prev >= s_max {
+    const MAX_SSR_STEPS: u32 = 25u;
+    for (var step = 0u; step < MAX_SSR_STEPS; step += 1u) {
+        if step >= total_steps || s_prev >= s_max {
             break;
         }
         var s_curr = s_max;
@@ -1078,7 +1079,8 @@ fn water_surface_reflection(input: MaterialInput, reflected_ray: vec3<f32>, view
     return reflection_color;
 }
 
-// Bruneton (EGSR 2010) analytic energy-conserving grazing rough Fresnel approximation.
+// Roughness-aware grazing Fresnel combining Bruneton (EGSR 2010) with Lagarde F90 dampening
+// so rough far-field ocean stays richly colored instead of washing out to flat white at grazing angles.
 fn water_rough_fresnel(incidence: f32, sigma: f32, exact_fresnel: f32) -> f32 {
     if sigma <= 0.001 {
         return exact_fresnel;
@@ -1086,36 +1088,45 @@ fn water_rough_fresnel(incidence: f32, sigma: f32, exact_fresnel: f32) -> f32 {
     let mu = clamp(incidence, 0.0, 1.0);
     let s = min(sigma, 0.55);
     let s_pow = s * sqrt(s);
-    let rough_f = 0.02037 + 0.97963 * pow(max(1.0 - mu, 0.0001), 5.0 * exp(-2.69 * s)) / (1.0 + 22.7 * s_pow);
+    let om = max(1.0 - mu, 0.0001);
+    let rough_f = 0.02037 + 0.97963 * pow(om, 5.0 * exp(-2.69 * s)) / (1.0 + 22.7 * s_pow);
+    let om2 = om * om;
+    let f90 = max(1.0 - 0.7 * sqrt(s), 0.02037);
+    let lagarde_f = 0.02037 + (f90 - 0.02037) * (om2 * om2 * om);
     let w = smoothstep(0.001, 0.04, s);
-    return clamp(mix(exact_fresnel, max(rough_f, 0.02037), w), 0.02, 0.98);
+    return clamp(mix(exact_fresnel, max(min(rough_f, lagarde_f), 0.02037), w), 0.02, 0.98);
 }
 
-// Single mip-pyramid level of Chermain-style procedural sub-pixel water micro-sparkle.
-fn water_glint_lod_level(p_drift: vec2<f32>, cell_scale: f32, h_t: f32, h_b: f32,
-    normal_half: f32, sigma_uv: vec2<f32>, micro_a2: f32) -> f32 {
-    let q = p_drift * cell_scale;
-    let cell = floor(q);
-    let h0 = water_hash32(cell);
-    // Smooth temporal phase blend so sub-pixel glints gently twinkle rather than freezing or strobing.
-    let t_phase = frame.time * 1.45 + h0.z * 6.2831853;
-    let t_idx = floor(t_phase);
-    let t_f = fract(t_phase);
-    let t_blend = t_f * t_f * (3.0 - 2.0 * t_f);
-    let ha = water_hash32(cell + vec2(t_idx * 17.3, -t_idx * 11.7));
-    let hb = water_hash32(cell + vec2((t_idx + 1.0) * 17.3, -(t_idx + 1.0) * 11.7));
-    let m = (mix(ha.xy, hb.xy, t_blend) - vec2(0.5)) * (2.35 * sigma_uv);
-    let du = h_t - m.x * normal_half;
-    let dv = h_b - m.y * normal_half;
-    return exp(-(du * du + dv * dv) / max(2.0 * micro_a2, 1e-5));
+fn water_hash12(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3(p.x, p.y, p.x) * 0.1031);
+    p3 += vec3(dot(p3, p3.yzx + vec3(33.33)));
+    return fract((p3.x + p3.y) * p3.z);
 }
 
-// Anisotropic LEADR / Cox-Munk dual-lobe GGX sun/moon glitter column + Chermain-style
-// procedural sub-pixel micro-sparkle BRDF: razor-sharp resolved close-up facets transition
-// seamlessly into twinkling sub-pixel diamond sparkles inside the Cox-Munk glitter column.
+// Poisson count with mean lam from one uniform u in (0, 1): inverse CDF with logistic tail for lam > 6.
+fn water_poisson(lam: f32, u: f32) -> f32 {
+    if lam > 6.0 {
+        return max(0.0, lam + sqrt(lam) * log(u / (1.0 - u)) / 1.702);
+    }
+    var p = exp(-lam);
+    var cdf = p;
+    var n = 0.0;
+    for (var k = 0; k < 12; k += 1) {
+        if u <= cdf {
+            break;
+        }
+        n += 1.0;
+        p *= lam / n;
+        cdf += p;
+    }
+    return n;
+}
+
+// Anisotropic LEADR / Cox-Munk dual-lobe GGX sun/moon glitter column + energy-conserving
+// Poisson-facet micro-glints (mean = 1.0, gated strictly inside the sun specular path).
 fn water_compute_glint(normal: vec3<f32>, view_ray: vec3<f32>, sunlight: vec3<f32>,
     surface_distance: f32, lost_var_uv: vec2<f32>, optical_fresnel: f32, lit_water: f32,
-    wave_dir: vec2<f32>, world_xz: vec2<f32>, footprint: f32) -> vec3<f32> {
+    wave_dir: vec2<f32>, world_xz: vec2<f32>, footprint: f32, vertical_depth: f32) -> vec3<f32> {
     if lit_water <= 0.0 {
         return vec3(0.0);
     }
@@ -1149,29 +1160,40 @@ fn water_compute_glint(normal: vec3<f32>, view_ray: vec3<f32>, sunlight: vec3<f3
     let dist_core = 1.0 / max(PI * norm_core * denom_core * denom_core, 0.00004);
     let dist_broad = 1.0 / max(PI * norm_broad * denom_broad * denom_broad, 0.0001);
 
-    // Chermain-style procedural sub-pixel micro-sparkle strictly masked inside the Cox-Munk column.
-    var sparkle = 0.0;
-    let var_avg = 0.5 * (lost_var_uv.x + lost_var_uv.y);
-    let sparkle_fade = smoothstep(0.0003, 0.0025, var_avg)
-        * smoothstep(5.0, 16.0, surface_distance)
-        * (1.0 - smoothstep(130.0, 240.0, surface_distance))
+    var raw_spec = 0.024 * dist_core + 0.0055 * dist_broad;
+    // Energy-conserving Poisson-facet glints: gated on sun-path pixels so ~95% of ocean skips it.
+    let glint_fade = smoothstep(4.0, 26.0, surface_distance)
+        * smoothstep(0.05, 0.30, vertical_depth)
+        * (1.0 - smoothstep(140.0, 260.0, surface_distance))
         * (1.0 - 0.85 * frame.rain);
-    if sparkle_fade > 0.01 && dist_broad > 0.25 {
-        let lod = log2(max(footprint * 2.2, 0.0625));
-        let lod0 = floor(lod);
-        let lod_f = fract(lod);
-        let scale0 = exp2(-lod0);
-        let p_drift = world_xz - wave_dir * (0.28 * frame.time);
-        let sigma_uv = sqrt(max(lost_var_uv, vec2(1e-5)));
-        let micro_a2 = max(0.00035, var_avg * 0.14);
-        let g0 = water_glint_lod_level(p_drift, scale0, h_t, h_b, normal_half, sigma_uv, micro_a2);
-        let g1 = water_glint_lod_level(p_drift, scale0 * 0.5, h_t, h_b, normal_half, sigma_uv, micro_a2);
-        let g_peak = mix(g0, g1, lod_f);
-        sparkle = g_peak * g_peak * min(dist_broad, 6.0) * (0.38 * sparkle_fade);
+    if glint_fade > 0.01 && raw_spec > 0.018 {
+        let lf = log2(max(footprint, 0.015)) + 0.85;
+        let l0 = floor(lf);
+        let lf_frac = lf - l0;
+        let voh = max(dot(-view_ray, half_vector), 0.05);
+        let per = 18000.0 * min(dist_broad, 40.0) * normal_half * 6.8e-5 / (4.0 * voh);
+        let p_drift = world_xz - wave_dir * (0.24 * frame.time);
+        var m = 0.0;
+        for (var j = 0; j < 2; j += 1) {
+            let l = l0 + f32(j);
+            let sz = exp2(l);
+            let cell = floor(p_drift / sz);
+            let lam = per * sz * sz;
+            let tt = frame.time * 2.6 + water_hash12(cell + vec2(l * 17.17)) * 64.0;
+            let it = floor(tt);
+            let u0 = clamp(water_hash12(cell * 1.31 + vec2(it * 3.7)), 1e-4, 0.9999);
+            let u1 = clamp(water_hash12(cell * 1.31 + vec2((it + 1.0) * 3.7)), 1e-4, 0.9999);
+            let n0 = water_poisson(lam, u0);
+            let n1 = water_poisson(lam, u1);
+            let w_j = select(lf_frac, 1.0 - lf_frac, j == 0);
+            let tf = tt - it;
+            let t_smooth = tf * tf * (3.0 - 2.0 * tf);
+            m += w_j * min(mix(n0, n1, t_smooth) / max(lam, 1e-4), 18.0);
+        }
+        raw_spec *= mix(1.0, m, glint_fade * 0.72);
     }
 
     let glint_fresnel = mix(0.22, 1.0, optical_fresnel);
-    let raw_spec = 0.024 * dist_core + 0.0055 * dist_broad + sparkle;
     let spec = raw_spec / (1.0 + 0.14 * raw_spec);
     return sunlight * (spec * normal_light * lit_water * glint_fresnel);
 }
@@ -1354,20 +1376,26 @@ fn water_compute_foam(input: MaterialInput, surface_distance: f32, vertical_dept
     let need_whitecap = is_top && detail_x > 0.05 && surface_distance < 48.0 && storm_wind > 0.01 && wave_crest > 0.35;
 
     var foam_noise = 0.0;
+    var foam_detail = 0.0;
     if need_shore || need_whitecap {
-        foam_noise = textureSampleLevel(surface_noise, surface_noise_sampler,
-            world.xz * 0.12 + vec2(0.02, -0.015) * frame.time, 0.0).r;
+        let fn_samp = textureSampleLevel(surface_noise, surface_noise_sampler,
+            world.xz * 0.12 + vec2(0.02, -0.015) * frame.time, 0.0);
+        foam_noise = fn_samp.r;
+        foam_detail = fn_samp.g;
     }
 
     var shore_foam = 0.0;
     if need_shore {
         let foam_dist_fade = 1.0 - smoothstep(8.0, 22.0, surface_distance);
         let lap = 0.14 * swash + 0.03 * sin(frame.time * 1.5 + dot(world.xz, vec2(0.85, 0.65)));
-        let shore_band = (1.0 - smoothstep(0.03, 0.28 + lap, vertical_depth)) * smoothstep(0.0, 0.035, vertical_depth);
+        // Fade out before the exact 0 m block edge and break into drifting organic patches (no white shoreline outline).
+        let shore_band = (1.0 - smoothstep(0.04, 0.30 + lap, vertical_depth))
+            * smoothstep(0.03, 0.16, vertical_depth);
         let swash_surge = 0.72 + 0.68 * swash + 0.35 * shore_steep;
-        let calm_gain = (0.12 + 0.26 * weather_wind()) * swash_surge;
-        shore_foam = smoothstep(0.42, 0.84, foam_noise + 0.12 * swash) * shore_band * smoothstep(0.20, 0.65, detail_x)
-            * (1.0 - fresnel * 0.68) * foam_dist_fade * calm_gain;
+        let raw_shore = clamp(shore_band * (0.18 + 0.30 * weather_wind()) * swash_surge, 0.0, 0.85);
+        let lace_pat = foam_noise * 0.65 + foam_detail * 0.35 + 0.10 * swash;
+        let eroded = smoothstep(1.02 - raw_shore, 1.28 - raw_shore, lace_pat) * sqrt(max(raw_shore, 0.0));
+        shore_foam = eroded * smoothstep(0.20, 0.65, detail_x) * (1.0 - fresnel * 0.68) * foam_dist_fade;
     }
 
     var whitecap_foam = 0.0;
@@ -1503,7 +1531,9 @@ fn refracted_water(input: MaterialInput) -> vec4<f32> {
     // Physical Monzon (EG 2024) 2nd-order RTE multi-scattering return weighted by optical thickness (1 - T).
     let ms_sun = jerlov.ms_albedo * sunlight * downwelling * (vec3(1.0) - transmission) * (lit_water * 0.075);
     let crest_sun_scatter = sunlight * downwelling * (lit_water * (0.26 * crest_sss)) * sss_tint;
-    let scatter = jerlov.scatter_albedo * (ambient + body_sun_scatter) + ms_sun + crest_sun_scatter;
+    // Shallow sunlit lagoon in-scatter boost: light bouncing off shallow bright sand crosses little water.
+    let shallow_boost = select(1.0, 1.0 + 0.85 * exp(-0.35 * max(vertical_depth, 0.0)), sun_side && background_depth > 0.0);
+    let scatter = jerlov.scatter_albedo * (ambient + body_sun_scatter) * shallow_boost + ms_sun + crest_sun_scatter;
     let wet_edge = select(1.0, mix(0.78, 1.0, smoothstep(0.0, 0.36, vertical_depth)), input.normal.y > 0.65 && background_depth > 0.0);
     behind *= wet_edge;
     if water_caustics && lit_water > 0.0 && background_depth > 0.0 && floor_caustic_mask > 0.01 {
@@ -1526,10 +1556,14 @@ fn refracted_water(input: MaterialInput) -> vec4<f32> {
     let foam_amount = water_compute_foam(input, surface_distance, vertical_depth, background_depth,
         fresnel, detail.x, coastal_damp, surface.crest, surface.flow_slope, surface.wave_dir,
         surface.swash, shore.steepness);
-    let contact_blend = select(1.0, smoothstep(0.0, 0.22, vertical_depth), input.normal.y > 0.65 && background_depth > 0.0);
+    let contact_blend = select(1.0, smoothstep(0.0, 0.14 + surface_distance * 0.0005, vertical_depth),
+        input.normal.y > 0.65 && background_depth > 0.0);
+    let shallow_refl = select(1.0, mix(0.48, 1.0, smoothstep(0.08, 0.85, vertical_depth)),
+        sun_side && background_depth > 0.0);
+    let surf_fresnel = fresnel * shallow_refl;
     let glint = water_compute_glint(normal, view_ray, sunlight, surface_distance, lost_var_uv,
         optical_fresnel, lit_water, surface.wave_dir, input.position.xz + frame.camera_position.xz,
-        footprint) * (1.0 - foam_amount * 0.75);
+        footprint, vertical_depth) * (1.0 - foam_amount * 0.75);
     var refracted = behind * transmission + scatter * (1.0 - transmission);
     if water_texture_mode != 0u {
         let texture_luma = dot(input.albedo.rgb, frame.luminance);
@@ -1541,7 +1575,8 @@ fn refracted_water(input: MaterialInput) -> vec4<f32> {
             refracted = mix(refracted, input.albedo.rgb * input.tint.rgb * (ambient + sunlight * (0.15 * lit_water)), 0.55);
         }
     }
-    let foam_light = ambient * 0.52 + sunlight * (0.18 * lit_water);
+    let foam_backlit = sunlight * (pow(clamp(dot(frame.light_direction, view_ray), 0.0, 1.0), 4.0) * 0.32 * lit_water);
+    let foam_light = ambient * 0.52 + sunlight * (0.18 * lit_water) + foam_backlit * (1.0 - foam_amount);
 
     var reflection_color = scatter;
     if water_reflections && sun_side && input.normal.y > 0.65 {
@@ -1551,9 +1586,12 @@ fn refracted_water(input: MaterialInput) -> vec4<f32> {
         let trough_ao = mix(0.84, 1.04, smoothstep(0.08, 0.72, surface.height));
         reflection_color *= mix(1.0, trough_ao, coastal_damp * (1.0 - smoothstep(18.0, 56.0, surface_distance)));
     }
-    var color = mix(refracted, reflection_color, fresnel) + glint;
+    var color = mix(refracted, reflection_color, surf_fresnel) + glint;
     if foam_amount > 0.0 {
-        color = mix(color, foam_light * vec3(0.88, 0.94, 0.98), foam_amount);
+        // Thin foam is tinted by the water underneath; dense foam transitions to bright aerated white.
+        let water_foam_tint = clamp(jerlov.scatter_albedo * 3.2 + vec3(0.32, 0.52, 0.56), vec3(0.35), vec3(0.90));
+        let foam_albedo = mix(water_foam_tint, vec3(0.93, 0.94, 0.92), smoothstep(0.15, 0.58, foam_amount));
+        color = mix(color, foam_light * foam_albedo, foam_amount);
     }
     if contact_blend < 1.0 {
         color = mix(behind, color, contact_blend);

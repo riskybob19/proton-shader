@@ -30,7 +30,9 @@ fn decode_cloud_rgb(enc: vec3<f32>) -> vec3<f32> {
 
 fn pack_screen_cloud_u32(v: vec4<f32>, is_native: bool, is_open_sky: bool) -> vec4<u32> {
     let base = pack4x8unorm(clamp(v, vec4(0.0), vec4(1.0)));
-    // Guarantee alpha byte >= 4 (0.0157 > 0.01 valid sentinel) before tagging the 2 LSBs:
+    // Guarantee alpha byte >= 4 (0.0157 > 0.01 valid sentinel) before tagging the 2 LSBs.
+    // Must use pure & 0xFCu (idempotent under re-packing: (23 & 0xFC) | 3 == 23) so
+    // non-traced moving frames never ratchet alpha upward toward sky!
     //   bit 24 = is_native   (1 = native raymarched, 0 = bilinear disocclusion fill)
     //   bit 25 = is_open_sky (1 = open sky depth <= 0, 0 = terrain-clipped depth > 0)
     let a_byte = max((base >> 24u) & 0xFCu, 4u);
@@ -224,17 +226,17 @@ fn compute(input: ComputeInput) {
         return;
     }
 
-    let full_size = vec2<i32>(textureDimensions(scene_depth));
+    let full_size = vec2<i32>(textureDimensions(opaque_depth));
     var depth: f32;
     if use_full {
-        depth = textureLoad(scene_depth, min(pixel, full_size - 1), 0);
+        depth = textureLoad(opaque_depth, min(pixel, full_size - 1), 0);
     } else {
         let full_base = min(pixel * 2, full_size - 1);
         let full_hi = min(full_base + vec2(1, 1), full_size - 1);
-        let d00 = textureLoad(scene_depth, full_base, 0);
-        let d10 = textureLoad(scene_depth, vec2(full_hi.x, full_base.y), 0);
-        let d01 = textureLoad(scene_depth, vec2(full_base.x, full_hi.y), 0);
-        let d11 = textureLoad(scene_depth, full_hi, 0);
+        let d00 = textureLoad(opaque_depth, full_base, 0);
+        let d10 = textureLoad(opaque_depth, vec2(full_hi.x, full_base.y), 0);
+        let d01 = textureLoad(opaque_depth, vec2(full_base.x, full_hi.y), 0);
+        let d11 = textureLoad(opaque_depth, full_hi, 0);
         depth = min(min(d00, d10), min(d01, d11));
     }
 
@@ -253,14 +255,13 @@ fn compute(input: ComputeInput) {
 
     let res = vec2<f32>(size);
     let uv = (vec2<f32>(pixel) + 0.5) / res;
-    let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let ray = sky_world_ray(ndc);
+    let ray = horizon_view_direction(uv);
 
     let is_open_sky = depth <= 0.0;
     var max_dist = 12000.0;
     var terrain_in_cloud = false;
     if depth > 0.0 {
-        let terrain_pos = view_position(uv, depth);
+        let terrain_pos = view_position_unjittered(uv, depth);
         let terrain_dist = length(terrain_pos);
         if !above_clouds {
             let end_y = eye_y + ray.y * terrain_dist + terrain_dist * terrain_dist * (0.5 / CLOUD_PLANET_RADIUS);
@@ -626,8 +627,9 @@ fn compute(input: ComputeInput) {
     // with crisp motion responsiveness that never drops clouds to low resolution.
     let alpha_jump = mix(1.0, 1.0 - smoothstep(0.14, 0.36, abs(fresh.a - history.a)), motion_amt);
     let parallax_damp = 1.0 - smoothstep(0.8, 4.0, parallax_px);
-    let rest_blend = select(0.82, 0.72, stride == 4);
-    let move_blend = select(0.55, 0.45, stride == 4);
+    let rain_rate = rain_transition_rate();
+    let rest_blend = select(0.84, 0.80, stride == 4) * mix(1.0, 0.78, rain_rate);
+    let move_blend = select(0.55, 0.45, stride == 4) * mix(1.0, 0.82, rain_rate);
     let target_blend = mix(rest_blend, move_blend, motion_amt);
     let age_cap = (prev_age + 0.25) / (prev_age + 1.25);
     let flush_now = refresh_ttl > 12.0;

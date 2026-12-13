@@ -36,3 +36,43 @@ fn regional_ground_albedo() -> vec3<f32> {
     let g = textureLoad(sky_lighting, GROUND_ALBEDO_CELL, 0);
     return select(vec3(0.14, 0.17, 0.10), g.rgb, g.a > 0.5);
 }
+
+// Asymmetric rain transition state (computed in atmosphere_compute.wgsl):
+//   .x = rain_cloud (fast ~6.5s attack with early lead, slow ~45s clearing)
+//   .y = rain_fog   (fast ~8s attack, slow ~35s mist decay for post-rain god rays)
+//   .z = rain_light (fast ~7s attack, medium ~22s recovery so sunbeams pierce parting clouds)
+//   .w = rain_wet   (fast ~9s attack, slow ~60s evaporation for glistening post-rain puddles)
+fn rain_state() -> vec4<f32> {
+    if frame.dimension != 0 {
+        return vec4(frame.rain, frame.rain, frame.rain, frame.wetness);
+    }
+    let rain_meta = textureLoad(sky_lighting, RAIN_RATE_CELL, 0);
+    if rain_meta.w < 0.5 {
+        return vec4(frame.rain, frame.rain, frame.rain, frame.wetness);
+    }
+    return clamp(textureLoad(sky_lighting, RAIN_STATE_CELL, 0), vec4(0.0), vec4(1.0));
+}
+
+fn rain_cloud() -> f32 {
+    return rain_state().x;
+}
+
+fn rain_fog() -> f32 {
+    return rain_state().y;
+}
+
+fn rain_light() -> f32 {
+    return rain_state().z;
+}
+
+fn rain_wet() -> f32 {
+    return rain_state().w;
+}
+
+fn rain_transition_rate() -> f32 {
+    if frame.dimension != 0 {
+        return 0.0;
+    }
+    let rain_meta = textureLoad(sky_lighting, RAIN_RATE_CELL, 0);
+    return select(0.0, clamp(rain_meta.x, 0.0, 1.0), rain_meta.w > 0.5);
+}

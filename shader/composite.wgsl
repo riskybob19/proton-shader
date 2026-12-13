@@ -151,8 +151,7 @@ fn post(input: PostInput) -> vec4<f32> {
     // Horizon draws the End backdrop separately from its ordinary sky stage (dimension 1 = End).
     // Use translation-free infinity unprojection so view-bobbing eye translation never shifts the sky.
     if frame.dimension == 1 && input.depth <= 0.0 {
-        let ndc = vec2(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);
-        let direction = sky_world_ray(ndc);
+        let direction = horizon_view_direction(input.uv);
         return vec4(end_sky(direction, input.color.rgb), 1.0);
     }
     let sky = input.depth <= 0.0;
@@ -161,8 +160,7 @@ fn post(input: PostInput) -> vec4<f32> {
     // upsampling onto Overworld open-sky pixels (razor-sharp 1080p terrain/foliage silhouettes),
     // preserving rain/snow/particles blended over sky.wgsl.
     if sky && frame.dimension == 0 && frame.eye_in < 2u && volumetric_clouds && cloud_cover > 0.0 {
-        let ndc = vec2(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);
-        let ray = sky_world_ray(ndc);
+        let ray = horizon_view_direction(input.uv);
         let above_clouds = frame.camera_position.y >= CLOUD_BASE - 8.0;
         var sc = sample_screen_cloud_bilateral(input.uv);
         let has_clouds = sc.a >= 0.0 && (above_clouds || ray.y >= -0.075);
@@ -189,7 +187,7 @@ fn post(input: PostInput) -> vec4<f32> {
             }
             var sky_rainbow = vec3(0.0);
             let map_max = vec2<i32>(i32(ENV_WIDTH) - 1, i32(ENV_HEIGHT) - 1);
-            if rainbows && frame.wetness > 0.0 && ray.y >= -0.072 {
+            if rainbows && max(rain_wet(), rain_fog()) > 0.001 && ray.y >= -0.072 {
                 let cell = clamp(vec2<i32>(cloud_map_texel(ray)), vec2(0), map_max);
                 let cloud_distance = textureLoad(cloud_aux, cell, 0).r;
                 let visible_distance = mix(cloud_distance, 2600.0, smoothstep(0.90, 1.0, sc.a));
@@ -231,7 +229,7 @@ fn post(input: PostInput) -> vec4<f32> {
                         let pano_raw = max(sample_environment(ray), vec4(0.0));
                         pano_cloud = max(pano_raw.rgb - base_atmo * pano_raw.a, vec3(0.0)) * (1.0 - p_fade);
                         pano_a = mix(pano_raw.a, 1.0, p_fade);
-                        if rainbows && frame.wetness > 0.0 && p_fade < 0.999 {
+                        if rainbows && max(rain_wet(), rain_fog()) > 0.001 && p_fade < 0.999 {
                             let cell = clamp(vec2<i32>(cloud_map_texel(ray)), vec2(0), map_max);
                             let cloud_distance = textureLoad(cloud_aux, cell, 0).r;
                             let visible_distance = mix(cloud_distance, 2600.0, smoothstep(0.90, 1.0, pano_a));
@@ -270,6 +268,27 @@ fn post(input: PostInput) -> vec4<f32> {
     let ray = world / max(ray_length, 1e-6);
     let distance = fog_distance(ray_length, input.depth);
 
+    // Sample screen-space clouds in front of terrain when camera or actual terrain world
+    // altitude reaches the cloud deck. When the camera is below the cloud deck, composite
+    // clouds onto terrain BEFORE air fog (matching the open-sky fog_front path) so distant
+    // LOD peaks never get raw unfogged storm clouds stamped over hundreds of meters of rain
+    // fog; when flying at/above cloud altitude, blend smoothly to cloud_front after fog.
+    var terrain_sc = vec4(0.0, 0.0, 0.0, -1.0);
+    var terrain_cloud_above_fog = 0.0;
+    if !sky && !use_underwater_fog() && frame.dimension == 0 && frame.eye_in < 2u
+        && volumetric_clouds && cloud_cover > 0.0 {
+        let cam_y = frame.camera_position.y;
+        let terrain_y = cam_y + ray.y * distance;
+        if max(cam_y, terrain_y) >= CLOUD_BASE - 1.0 {
+            terrain_sc = sample_screen_cloud_bilateral(input.uv);
+            if terrain_sc.a >= 0.0 {
+                terrain_cloud_above_fog = smoothstep(CLOUD_BASE - 36.0, CLOUD_BASE - 8.0, cam_y);
+                let clouded_terrain = terrain.rgb * terrain_sc.a + terrain_sc.rgb;
+                terrain = vec4(mix(clouded_terrain, terrain.rgb, terrain_cloud_above_fog), terrain.a);
+            }
+        }
+    }
+
     var rainbow = vec3(0.0);
     if !sky && frame.eye_in == 0u && distance > 250.0 {
         rainbow = rainbow_color(ray, distance);
@@ -281,21 +300,25 @@ fn post(input: PostInput) -> vec4<f32> {
     var best_scattering = vec3(0.0);
     if guide.all_match {
         let fog_tap = textureSampleLevel(fog_scattering, linear_sampler, input.uv, 0.0);
-        let bs = fog_tap.rgb;
-        // On smooth foreground/midground terrain (<140m), Rayleigh chromatic dispersion is <0.5%,
-        // so reuse half-res fog_scattering.a directly (eliminates 4 sky_lighting loads + 5 exp()
-        // calls on ~70% of full-res pixels). Keep exact full-res RGB transmittance underwater, on
-        // silhouettes (!guide.all_match), and on distant (>140m) mountains.
-        var trans: vec3<f32>;
-        if !sky && !use_underwater_fog() && distance < 140.0 {
-            trans = vec3(clamp(fog_tap.a, 0.0, 1.0));
-        } else {
-            trans = fog_transmittance_at(ray, input.depth, distance);
+        // Reject bilinear fast-path if any tap in the 2x2 footprint was a sky sentinel (a < 0)
+        // so half-res sky texels can never pull terrain silhouettes toward black.
+        if sky || fog_tap.a >= 0.0 {
+            let bs = fog_tap.rgb;
+            // On smooth foreground/midground terrain (<140m), Rayleigh chromatic dispersion is <0.5%,
+            // so reuse half-res fog_scattering.a directly (eliminates 4 sky_lighting loads + 5 exp()
+            // calls on ~70% of full-res pixels). Keep exact full-res RGB transmittance underwater, on
+            // silhouettes (!guide.all_match), and on distant (>140m) mountains.
+            var trans: vec3<f32>;
+            if !sky && !use_underwater_fog() && distance < 140.0 {
+                trans = vec3(clamp(fog_tap.a, 0.0, 1.0));
+            } else {
+                trans = fog_transmittance_at(ray, input.depth, distance);
+            }
+            let cloud_vis = clamp(dot(trans, vec3(0.333333)), 0.0, 1.0);
+            color = terrain.rgb * trans + bs + rainbow * cloud_vis;
+            best_scattering = bs;
+            total = -1.0;
         }
-        let cloud_vis = clamp(dot(trans, vec3(0.333333)), 0.0, 1.0);
-        color = terrain.rgb * trans + bs + rainbow * cloud_vis;
-        best_scattering = bs;
-        total = -1.0;
     }
     if total == 0.0 {
         let analytic_trans = fog_transmittance_at(ray, input.depth, distance);
@@ -314,7 +337,11 @@ fn post(input: PostInput) -> vec4<f32> {
                     continue;
                 }
                 let cell = clamp(guide.corner + offset, vec2(0), guide.size - 1);
-                let volume = textureLoad(fog_scattering, cell, 0).rgb;
+                let tap_fog = textureLoad(fog_scattering, cell, 0);
+                if !sky && tap_fog.a < 0.0 {
+                    continue;
+                }
+                let volume = tap_fog.rgb;
                 if is_best {
                     best_diff = diff;
                     best_scattering = volume;
@@ -342,6 +369,9 @@ fn post(input: PostInput) -> vec4<f32> {
             color = terrain.rgb + rainbow;
         }
     }
+    if terrain_sc.a >= 0.0 && terrain_cloud_above_fog > 0.001 {
+        color = mix(color, color * terrain_sc.a + terrain_sc.rgb, terrain_cloud_above_fog);
+    }
     if use_underwater_fog() {
         let shaft_hint = select(best_scattering, scattering / max(total, 1e-4), total > 0.001);
         color += underwater_marine_snow_glow(ray, distance, shaft_hint);
@@ -359,7 +389,7 @@ fn post(input: PostInput) -> vec4<f32> {
             let r_eucl = sqrt(ax * ax + az * az);
             let r_norm = clamp(mix(r_eucl, r_cheb, 0.55) / end, 0.0, 1.0);
             let edge_band = smoothstep(0.68, 0.99, r_norm);
-            let peak_keep = 1.0 - 0.72 * smoothstep(0.0, 0.22, ray.y);
+            let peak_keep = 1.0 - (0.72 * (1.0 - 0.65 * frame.rain)) * smoothstep(0.0, 0.22, ray.y);
             let v_fade = 1.0 - smoothstep(0.0, v_band, world.y + end);
             let border = clamp(max(edge_band * edge_band * peak_keep, v_fade), 0.0, 1.0);
             if border > 0.002 {
@@ -378,19 +408,6 @@ fn post(input: PostInput) -> vec4<f32> {
                 let cave = (1.0 - smoothstep(49.0, 63.0, frame.camera_position.y))
                     * (1.0 - smoothstep(0.03, 0.30, frame.eye_light_smooth.y));
                 color = mix(color, border_fog_color * (1.0 - cave), border * sky_access);
-            }
-        }
-    }
-    // Composite half-res screen-space clouds cleanly in front of terrain + fog + border
-    // ONLY when camera or terrain actually reaches the cloud deck (prevents open-sky clouds
-    // in mixed 2x2 silhouette quads from bleeding onto foreground mountains below CLOUD_BASE).
-    if !sky && frame.dimension == 0 && frame.eye_in < 2u && volumetric_clouds && cloud_cover > 0.0 {
-        let cam_y = frame.camera_position.y;
-        let end_y = cam_y + ray.y * distance + distance * distance * (0.5 / CLOUD_PLANET_RADIUS);
-        if max(cam_y, end_y) >= CLOUD_BASE - 1.0 {
-            let sc = sample_screen_cloud_bilateral(input.uv);
-            if sc.a >= 0.0 {
-                color = color * sc.a + sc.rgb;
             }
         }
     }

@@ -1,15 +1,17 @@
 schema = 1
 id = "proton"
 name = "Proton"
-version = "2.0.0"
+version = "2.3.14"
 api = "0.2"
-description = "Proton — a high-performance native Horizon shader with 8-wavelength spectral atmosphere, volumetric Nubis clouds, Hi-Z DDA reflections, Decima distant shadows, Moffat/Bortle-1 night skies, physical foliage & water optics, and RDR2 Filmic / Khronos PBR Neutral grading. (Tip: set Minecraft Vignette to Off for cleanest dark skies.)"
+description = "Proton — a high-performance native Horizon shader with 8-wavelength spectral atmosphere, volumetric Nubis clouds, Hi-Z DDA reflections, Decima distant shadows, Moffat/Bortle-1 night skies, physical foliage & water optics, and AgX / RDR2 Filmic / Khronos PBR Neutral grading. (Tip: set Minecraft Vignette to Off for cleanest dark skies.)"
 authors = ["rickbob19"]
 shared = ["common.wgsl"]
+post_opaque = true
 
 [frame]
 blend = "linear"
 fog = "pack"
+jitter = "temporal_aa"
 
 [sky]
 file = "sky.wgsl"
@@ -17,12 +19,13 @@ clouds = false
 sun = false
 moon = false
 stars = false
+sun_path_rotation = 28.0
 reads = ["sky_lighting", "cloud_environment_map", "cloud_aux"]
-files = ["atmosphere_read.wgsl", "clouds.wgsl", "environment.wgsl", "celestial.wgsl", "rainbow.wgsl", "air_fog_common.wgsl", "shadow_projection.wgsl"]
+files = ["atmosphere_read.wgsl", "clouds.wgsl", "environment.wgsl", "environment_read.wgsl", "celestial.wgsl", "rainbow.wgsl", "air_fog_common.wgsl", "shadow_projection.wgsl"]
 
 [material]
 file = "material.wgsl"
-reads = ["sky_lighting", "cloud_environment_map", "cloud_aux", "taa_history_previous", "world_volumes_previous", "water_ocean_previous"]
+reads = ["sky_lighting", "cloud_environment_map", "cloud_aux", "taa_history_previous", "world_volumes_previous", "water_ocean_previous", "cloud_screen_history_previous"]
 files = ["atmosphere_read.wgsl", "skylight_mapping.wgsl", "heightfield_common.wgsl", "trunk_volume_common.wgsl", "shadow_transmission.wgsl", "world_lighting.wgsl", "conductors.wgsl", "surface_data.wgsl", "wet_surfaces.wgsl", "environment.wgsl", "environment_read.wgsl", "cloud_shadow_read.wgsl", "reflection_options.wgsl", "reflection_history_read.wgsl", "water_options.wgsl", "water.wgsl", "translucent.wgsl", "shadow_projection.wgsl", "pack_shadow_read.wgsl"]
 
 [entity]
@@ -54,6 +57,24 @@ wrap = "repeat"
 [[textures]]
 id = "galaxy_atlas"
 file = "galaxy.png"
+filter = "linear"
+wrap = "clamp"
+
+[[textures]]
+id = "galaxy_atlas_tr"
+file = "galaxy_tr.png"
+filter = "linear"
+wrap = "clamp"
+
+[[textures]]
+id = "galaxy_atlas_bl"
+file = "galaxy_bl.png"
+filter = "linear"
+wrap = "clamp"
+
+[[textures]]
+id = "galaxy_atlas_br"
+file = "galaxy_br.png"
 filter = "linear"
 wrap = "clamp"
 
@@ -124,6 +145,101 @@ sprites = ["minecraft:block/tall_seagrass_top"]
 [[materials]]
 id = 7
 sprites = ["minecraft:block/tall_seagrass_bottom"]
+
+# Integrated PBR (IPBR) block categories (IDs 10..19, disjoint from foliage wind IDs 1..7).
+[[materials]]
+id = 10
+sprites = [
+    "minecraft:block/gold_block", "minecraft:block/raw_gold_block",
+    "minecraft:block/bell*",
+]
+
+[[materials]]
+id = 11
+sprites = [
+    "minecraft:block/copper_block", "minecraft:block/cut_copper",
+    "minecraft:block/exposed_copper", "minecraft:block/weathered_copper", "minecraft:block/oxidized_copper",
+    "minecraft:block/raw_copper_block", "minecraft:block/lightning_rod",
+    "minecraft:block/*copper_grate*", "minecraft:block/*chiseled_copper*",
+    "minecraft:block/*copper_door*", "minecraft:block/*copper_trapdoor*",
+]
+
+[[materials]]
+id = 12
+sprites = [
+    "minecraft:block/netherite_block", "minecraft:block/anvil*", "minecraft:block/cauldron*",
+    "minecraft:block/hopper*", "minecraft:block/blast_furnace*", "minecraft:block/lodestone*",
+    "minecraft:block/chain", "minecraft:block/iron_bars",
+]
+
+[[materials]]
+id = 13
+sprites = [
+    "minecraft:block/iron_block", "minecraft:block/raw_iron_block",
+    "minecraft:block/iron_door*", "minecraft:block/iron_trapdoor",
+]
+
+[[materials]]
+id = 14
+sprites = [
+    "minecraft:block/*_wool", "minecraft:block/*_carpet", "minecraft:block/hay_block*",
+    "minecraft:block/sponge", "minecraft:block/wet_sponge",
+    "minecraft:block/moss_carpet", "minecraft:block/pale_moss_carpet",
+    "minecraft:block/target*",
+]
+
+[[materials]]
+id = 15
+sprites = [
+    "minecraft:block/*_planks", "minecraft:block/stripped_*_log*", "minecraft:block/stripped_*_wood",
+    "minecraft:block/stripped_*_stem*", "minecraft:block/bamboo_mosaic",
+    "minecraft:block/barrel*", "minecraft:block/bookshelf", "minecraft:block/chiseled_bookshelf*",
+    "minecraft:block/crafting_table*", "minecraft:block/loom*", "minecraft:block/cartography_table*",
+    "minecraft:block/fletching_table*", "minecraft:block/smithing_table*", "minecraft:block/composter*",
+    "minecraft:block/lectern*", "minecraft:block/note_block", "minecraft:block/jukebox*",
+    "minecraft:block/beehive*", "minecraft:block/bee_nest*",
+]
+
+[[materials]]
+id = 16
+sprites = [
+    "minecraft:block/*_concrete", "minecraft:block/*_terracotta", "minecraft:block/terracotta",
+    "minecraft:block/clay", "minecraft:block/packed_mud",
+    "minecraft:block/smooth_quartz*", "minecraft:block/smooth_sandstone*", "minecraft:block/smooth_red_sandstone*",
+    "minecraft:block/bone_block*",
+]
+
+[[materials]]
+id = 17
+sprites = [
+    "minecraft:block/cobblestone", "minecraft:block/mossy_cobblestone", "minecraft:block/cobbled_deepslate",
+    "minecraft:block/deepslate", "minecraft:block/deepslate_top", "minecraft:block/stone_bricks",
+    "minecraft:block/mossy_stone_bricks", "minecraft:block/cracked_stone_bricks", "minecraft:block/chiseled_stone_bricks",
+    "minecraft:block/bricks", "minecraft:block/mud_bricks", "minecraft:block/tuff*",
+    "minecraft:block/andesite", "minecraft:block/diorite", "minecraft:block/granite",
+    "minecraft:block/netherrack", "minecraft:block/basalt*", "minecraft:block/gravel",
+    "minecraft:block/dirt", "minecraft:block/coarse_dirt", "minecraft:block/rooted_dirt",
+    "minecraft:block/mud", "minecraft:block/soul_soil", "minecraft:block/podzol*",
+    "minecraft:block/mycelium*", "minecraft:block/farmland*",
+]
+
+[[materials]]
+id = 18
+sprites = [
+    "minecraft:block/iron_ore", "minecraft:block/deepslate_iron_ore",
+    "minecraft:block/gold_ore", "minecraft:block/deepslate_gold_ore", "minecraft:block/nether_gold_ore",
+    "minecraft:block/copper_ore", "minecraft:block/deepslate_copper_ore",
+    "minecraft:block/ancient_debris*",
+]
+
+[[materials]]
+id = 19
+sprites = [
+    "minecraft:block/diamond_ore", "minecraft:block/deepslate_diamond_ore",
+    "minecraft:block/emerald_ore", "minecraft:block/deepslate_emerald_ore",
+    "minecraft:block/lapis_ore", "minecraft:block/deepslate_lapis_ore",
+    "minecraft:block/nether_quartz_ore",
+]
 
 [[tags]]
 id = "leaves"
@@ -253,14 +369,10 @@ sprites = [
 id = "snow_and_ores"
 sprites = [
     "minecraft:block/snow", "minecraft:block/powder_snow",
-    "minecraft:block/diamond_ore", "minecraft:block/deepslate_diamond_ore",
-    "minecraft:block/emerald_ore", "minecraft:block/deepslate_emerald_ore",
-    "minecraft:block/gold_ore", "minecraft:block/deepslate_gold_ore",
     "minecraft:block/redstone_ore", "minecraft:block/deepslate_redstone_ore",
-    "minecraft:block/lapis_ore", "minecraft:block/deepslate_lapis_ore",
-    "minecraft:block/nether_quartz_ore", "minecraft:block/redstone_block",
-    "minecraft:block/crying_obsidian", "minecraft:block/amethyst_cluster",
-    "minecraft:block/small_amethyst_bud", "minecraft:block/medium_amethyst_bud", "minecraft:block/large_amethyst_bud",
+    "minecraft:block/redstone_block", "minecraft:block/crying_obsidian",
+    "minecraft:block/amethyst_cluster", "minecraft:block/small_amethyst_bud",
+    "minecraft:block/medium_amethyst_bud", "minecraft:block/large_amethyst_bud",
     "minecraft:block/sculk*", "minecraft:block/magma", "minecraft:block/glow_lichen",
 ]
 
@@ -404,7 +516,7 @@ name = "Half-resolution volumetric fog and terrain clouds"
 scale = 0.5
 output = "fog_scattering"
 reads = ["sky_lighting", "cloud_aux", "cloud_environment_map", "world_volumes"]
-files = ["atmosphere_read.wgsl", "shadow_transmission.wgsl", "clouds.wgsl", "air_fog_common.wgsl", "air_fog.wgsl", "underwater_fog.wgsl", "environment.wgsl", "cloud_shadow_read.wgsl", "rainbow.wgsl", "heightfield_common.wgsl", "shadow_projection.wgsl", "pack_shadow_read.wgsl"]
+files = ["atmosphere_read.wgsl", "shadow_transmission.wgsl", "clouds.wgsl", "air_fog_common.wgsl", "air_fog.wgsl", "underwater_fog.wgsl", "environment.wgsl", "environment_read.wgsl", "cloud_shadow_read.wgsl", "rainbow.wgsl", "heightfield_common.wgsl", "shadow_projection.wgsl", "pack_shadow_read.wgsl"]
 
 [[post]]
 file = "gi_temporal_compute.wgsl"
@@ -424,13 +536,13 @@ files = ["atmosphere_read.wgsl", "shadow_transmission.wgsl", "clouds.wgsl", "air
 
 [[post]]
 file = "bloom.wgsl"
-name = "Bloom highlights"
+name = "Bloom highlights (0.5x Karis extract)"
 output = "bloom_near"
-scale = 0.25
+scale = 0.5
 
 [[post]]
 file = "bloom_wide.wgsl"
-name = "Wide bloom"
+name = "Wide bloom downsample (0.25x)"
 output = "bloom_wide"
 scale = 0.25
 
@@ -438,6 +550,30 @@ scale = 0.25
 file = "bloom_far.wgsl"
 name = "Far atmospheric bloom halo"
 output = "bloom_far"
+scale = 0.25
+
+[[post]]
+file = "bloom_ssms.wgsl"
+name = "Ultra-wide SSMS atmospheric halation"
+output = "bloom_ssms"
+scale = 0.25
+
+[[post]]
+file = "bloom_upsample.wgsl"
+name = "Tent upsample multi-scale bloom pyramid"
+output = "bloom_wide"
+scale = 0.25
+
+[[post]]
+file = "ssms_extract.wgsl"
+name = "Unthresholded optical-depth-premultiplied APSF SSMS core"
+output = "ssms_core"
+scale = 0.25
+
+[[post]]
+file = "ssms_skirt.wgsl"
+name = "APSF heavy-tailed SSMS skirt"
+output = "ssms_skirt"
 scale = 0.25
 
 [[post]]
@@ -562,7 +698,7 @@ default = 1.0
 id = "color_grading"
 name = "Color grading"
 type = "choice"
-values = ["RDR2 Filmic", "Khronos PBR Neutral"]
+values = ["RDR2 Filmic", "AgX Filmic", "Khronos PBR Neutral"]
 default = "RDR2 Filmic"
 
 [[options]]
@@ -641,7 +777,7 @@ default = 0.65
 id = "soft_shadows"
 name = "Variable shadow softness"
 type = "bool"
-default = false
+default = true
 
 [[options]]
 id = "cached_distant_shadows"
@@ -668,7 +804,7 @@ type = "float"
 min = 0.0
 max = 1.0
 step = 0.05
-default = 0.25
+default = 0.26
 
 [[options]]
 id = "snow_opacity"
@@ -826,10 +962,19 @@ step = 0.05
 default = 0.45
 
 [[options]]
+id = "cas_strength"
+name = "Sharpness (CAS)"
+type = "float"
+min = 0.0
+max = 2.0
+step = 0.05
+default = 1.0
+
+[[options]]
 id = "spatial_upscaler"
 name = "Spatial upscaler (<100% scale)"
 type = "choice"
-values = ["SGSR 1 (Anisotropic)", "FSR 1 (EASU + RCAS)", "Catmull-Rom (Fast)", "Bilinear"]
+values = ["SGSR 1 (Anisotropic)", "FSR 1 (EASU + RCAS)", "Catmull-Rom (Fast)", "Bilinear", "Off"]
 default = "SGSR 1 (Anisotropic)"
 
 [[pages]]
@@ -875,4 +1020,4 @@ items = ["bump_strength", "labpbr_maps", "labpbr_pom", "wet_surfaces", "temporal
 [[pages]]
 id = "display"
 name = "Display and post-processing"
-items = ["color_grading", "exposure", "color_saturation", "bloom_strength", "sun_lens_halo", "temporal_aa", "spatial_aa", "spatial_upscaler"]
+items = ["color_grading", "exposure", "color_saturation", "bloom_strength", "sun_lens_halo", "cas_strength", "temporal_aa", "spatial_aa", "spatial_upscaler"]

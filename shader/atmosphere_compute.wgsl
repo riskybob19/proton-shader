@@ -67,18 +67,51 @@ fn rgb_to_spec8_albedo(rgb: vec3<f32>) -> Spec8 {
     return Spec8(clamp(lo, vec4(0.02), vec4(0.90)), clamp(hi, vec4(0.02), vec4(0.90)));
 }
 
+// Asymmetric 4-channel rain transition state:
+//   .x = rain_cloud: fast attack (~6.5s, early lead so overcast forms before heavy rain), slow ~45s clearing
+//   .y = rain_fog:   fast attack (~8s), slow ~35s release so humid mist lingers for post-rain god rays
+//   .z = rain_light: fast attack (~7s), medium ~22s release so sunlight breaks through parting clouds
+//   .w = rain_wet:   fast attack (~9s), slow ~60s evaporation (slightly faster in warm sun)
+fn compute_rain_state() -> vec4<f32> {
+    let raw_rain = clamp(frame.rain, 0.0, 1.0);
+    let raw_wet = clamp(max(frame.wetness, raw_rain), 0.0, 1.0);
+    let target_cloud = clamp(pow(raw_rain, 0.62), 0.0, 1.0);
+    let target_fog = raw_rain;
+    let target_light = clamp(pow(raw_rain, 0.78), 0.0, 1.0);
+    let target_wet = raw_wet;
+    let goal = vec4(target_cloud, target_fog, target_light, target_wet);
+
+    let prev_meta = textureLoad(sky_lighting_previous, RAIN_RATE_CELL, 0);
+    let dt = frame.delta_time;
+    if prev_meta.w < 0.5 || dt <= 0.0 || dt >= 0.50 {
+        return goal;
+    }
+    let prev = clamp(textureLoad(sky_lighting_previous, RAIN_STATE_CELL, 0), vec4(0.0), vec4(1.0));
+    let sun_dry = mix(1.0, 0.78, smoothstep(0.05, 0.45, frame.sun_direction.y) * smoothstep(0.25, 0.85, frame.temperature));
+    let tau = vec4(
+        select(16.0, 2.0, goal.x > prev.x),
+        select(12.0, 5.2, goal.y > prev.y),
+        select(8.0, 2.2, goal.z > prev.z),
+        select(24.0 * sun_dry, 3.0, goal.w > prev.w),
+    );
+    let alpha = vec4(1.0) - exp(-vec4(dt) / tau);
+    let next = mix(prev, goal, alpha);
+    return select(next, goal, abs(next - goal) < vec4(0.002));
+}
+
 // Regional lithosphere ground-bounce albedo target (linear Rec.709) driven by biome climate,
 // snowfall, alpine elevation, and surface wetness darkening.
 fn ground_albedo_target() -> vec3<f32> {
+    let rs = compute_rain_state();
     let temp = frame.temperature;
     let down = frame.downfall;
     let snow_temp = 1.0 - smoothstep(0.02, 0.20, temp);
-    let snow_precip = select(0.0, smoothstep(0.05, 0.55, max(frame.rain, frame.wetness)), frame.precipitation == 2u);
+    let snow_precip = select(0.0, smoothstep(0.05, 0.55, max(rs.x, rs.w)), frame.precipitation == 2u);
     let high_peak_snow = smoothstep(130.0, 195.0, frame.camera_position.y) * (1.0 - smoothstep(0.25, 0.65, temp));
     let w_snow = clamp(max(max(snow_temp, snow_precip * 0.75), high_peak_snow * 0.70), 0.0, 1.0);
     let w_arid = smoothstep(0.75, 1.35, temp) * (1.0 - smoothstep(0.05, 0.35, down));
     let w_lush = smoothstep(0.65, 0.95, down) * smoothstep(0.45, 0.90, temp);
-    let wet_darken = mix(1.0, 0.78, frame.wetness * (1.0 - w_snow));
+    let wet_darken = mix(1.0, 0.78, rs.w * (1.0 - w_snow));
 
     var alb = vec3(0.14, 0.17, 0.10);
     alb = mix(alb, vec3(0.08, 0.13, 0.06), w_lush * 0.80);
@@ -237,9 +270,10 @@ fn spectral_hillaire_eval(view_y: f32, light_y: f32, cosine: f32, steps: u32) ->
     // Weather-reactive two-layer Mie aerosols:
     //  - ABL cap (0.72 km) reacts strongly to humidity/rain, concentrating golden-hour horizon bands
     //  - Free-troposphere mode (3.40 km) preserves clean alpine upper-sky clarity
-    let hum = clamp(0.42 + 0.28 * sin(2.0 * weather_cycle() + 0.7) + 0.38 * frame.wetness, 0.0, 1.0);
-    let abl_mult = mix(0.68, 1.78, hum) * (1.0 + 0.42 * frame.rain) * 1.18;
-    let free_mult = mix(0.09, 0.135, hum) * (1.0 + 0.15 * frame.rain);
+    let rs = compute_rain_state();
+    let hum = clamp(0.42 + 0.28 * sin(2.0 * weather_cycle() + 0.7) + 0.38 * rs.w, 0.0, 1.0);
+    let abl_mult = mix(0.68, 1.78, hum) * (1.0 + 0.42 * rs.y) * 1.18;
+    let free_mult = mix(0.09, 0.135, hum) * (1.0 + 0.15 * rs.y);
     let beta_abl_lo = SPEC_BETA_M_ABL_LO * abl_mult;
     let beta_abl_hi = SPEC_BETA_M_ABL_HI * abl_mult;
     let beta_abl_s_lo = beta_abl_lo * SPEC_MIE_ABL_ALBEDO;
@@ -318,8 +352,9 @@ fn spectral_hillaire_eval(view_y: f32, light_y: f32, cosine: f32, steps: u32) ->
 // Jendersie & d'Eon (SIGGRAPH 2023) analytic Draine + HG aerosol phase modulated
 // by smooth regional humidity (no raw biome downfall so sky never pops at borders).
 fn mie_phase(cosine: f32, g: f32) -> f32 {
-    let hum = clamp(0.42 + 0.28 * sin(2.0 * weather_cycle() + 0.7) + 0.38 * frame.wetness, 0.0, 1.0);
-    let g_eff = clamp(mix(g + 0.03, g - 0.06, hum * 0.7 + frame.rain * 0.3), 0.55, 0.93);
+    let rs = compute_rain_state();
+    let hum = clamp(0.42 + 0.28 * sin(2.0 * weather_cycle() + 0.7) + 0.38 * rs.w, 0.0, 1.0);
+    let g_eff = clamp(mix(g + 0.03, g - 0.06, hum * 0.7 + rs.y * 0.3), 0.55, 0.93);
     let hg = hg_phase(cosine, g_eff);
     let draine = draine_phase(cosine, 0.62, mix(8.0, 18.0, hum));
     return mix(hg, draine, 0.28 + 0.14 * hum);
@@ -351,9 +386,12 @@ fn sky_radiance(direction: vec3<f32>) -> vec3<f32> {
             * vec3(0.23, 0.32, 0.48) * (night * lunar_brightness());
     }
     let elev = max(direction.y, 0.0);
+    let rs_sky = compute_rain_state();
+    let overcast = rs_sky.z;
+    let sky_cloud_dim = rs_sky.x;
     // Physical civil twilight optics (Earth's Shadow, Belt of Venus, Chappuis Ozone zenith).
     let civil_twilight = smoothstep(-0.15, -0.02, solar_elevation) * (1.0 - smoothstep(0.01, 0.11, solar_elevation))
-        * (1.0 - 0.85 * frame.rain);
+        * (1.0 - 0.85 * overcast);
     let anti_sun = clamp(-dot(normalize(vec3(direction.x, 0.0, direction.z) + vec3(1e-5, 0.0, 0.0)),
         normalize(vec3(frame.sun_direction.x, 0.0, frame.sun_direction.z) + vec3(1e-5, 0.0, 0.0))), 0.0, 1.0);
     let anti_lobe = anti_sun * anti_sun;
@@ -369,17 +407,17 @@ fn sky_radiance(direction: vec3<f32>) -> vec3<f32> {
     var sky_color = to_bt709(radiance);
     sky_color *= mix(vec3(1.0), vec3(0.46, 0.54, 0.72), earth_shadow * 0.75);
     sky_color *= mix(vec3(1.0), vec3(0.84, 0.86, 1.08), ozone_zenith * 0.45);
-    sky_color += vec3(0.19, 0.085, 0.125) * (venus_band * (0.45 + 0.55 * (1.0 - frame.rain)));
+    sky_color += vec3(0.19, 0.085, 0.125) * (venus_band * (0.45 + 0.55 * (1.0 - overcast)));
 
     // Mesospheric night airglow (van Rhijn limb brightening peaking 5-18 deg above horizon).
     let limb = smoothstep(0.0, 0.08, elev) * (1.0 - smoothstep(0.16, 0.65, elev));
     let airglow = (vec3(0.0024, 0.0044, 0.011) + vec3(0.0028, 0.0058, 0.0068) * limb)
-        * (0.55 + 0.45 * night) * (1.0 - 0.55 * frame.rain);
+        * (0.55 + 0.45 * night) * (1.0 - 0.55 * sky_cloud_dim);
     // Analytic Zodiacal Light: faint sunlit interplanetary dust cone rising along the tilted
     // ecliptic plane after evening astronomical twilight and before dawn on dark nights.
     let zod_time = smoothstep(-0.54, -0.22, solar_elevation)
         * (1.0 - smoothstep(-0.15, -0.04, solar_elevation))
-        * (1.0 - 0.75 * lunar_brightness()) * (1.0 - frame.rain);
+        * (1.0 - 0.75 * lunar_brightness()) * (1.0 - sky_cloud_dim);
     var zodiacal = vec3(0.0);
     if zod_time > 0.001 && elev > 0.005 {
         let sun_h = normalize(vec3(frame.sun_direction.x, 0.0, frame.sun_direction.z) + vec3(1e-5, 0.0, 0.0));
@@ -395,15 +433,16 @@ fn sky_radiance(direction: vec3<f32>) -> vec3<f32> {
     sky_color += airglow + zodiacal + storm_flash() * vec3(0.44, 0.63, 0.95) * (0.24 * flash_align);
 
     let grey = dot(sky_color, frame.luminance);
-    return mix(sky_color, vec3(grey) * vec3(0.82, 0.91, 1.04), frame.rain * 0.67);
+    return mix(sky_color, vec3(grey) * vec3(0.82, 0.91, 1.04), overcast * 0.67);
 }
 
 // Unified 8-wavelength spectral transmittance for solar disc & direct world irradiance:
 // evaluates the exact live Rayleigh + 2-layer aerosol + Chappuis ozone atmosphere.
 fn spectral_beam_rgb(elevation: f32) -> vec3<f32> {
-    let hum = clamp(0.42 + 0.28 * sin(2.0 * weather_cycle() + 0.7) + 0.38 * frame.wetness, 0.0, 1.0);
-    let abl_mult = mix(0.68, 1.78, hum) * (1.0 + 0.42 * frame.rain) * 1.18;
-    let free_mult = mix(0.09, 0.135, hum) * (1.0 + 0.15 * frame.rain);
+    let rs = compute_rain_state();
+    let hum = clamp(0.42 + 0.28 * sin(2.0 * weather_cycle() + 0.7) + 0.38 * rs.w, 0.0, 1.0);
+    let abl_mult = mix(0.68, 1.78, hum) * (1.0 + 0.42 * rs.y) * 1.18;
+    let free_mult = mix(0.09, 0.135, hum) * (1.0 + 0.15 * rs.y);
     let ly_eff = min(1.0, max(elevation, 0.002) + 0.009 * exp(-max(elevation + 0.03, 0.0) * 16.0));
     let t_spec = spec_solar_transmittance(SPEC_R_EARTH + 0.1, ly_eff,
         SPEC_BETA_M_ABL_LO * abl_mult, SPEC_BETA_M_ABL_HI * abl_mult,
@@ -618,9 +657,23 @@ fn compute(input: ComputeInput) {
         } else if all(cell == CLOUD_WEATHER_CELL) {
             let cw = regional_cloud_weather();
             textureStore(sky_lighting, cell, vec4(cw.x, cw.y, 0.0, 16.0));
+        } else if all(cell == RAIN_STATE_CELL) {
+            textureStore(sky_lighting, cell, compute_rain_state());
+        } else if all(cell == RAIN_RATE_CELL) {
+            let next_rs = compute_rain_state();
+            let prev_meta = textureLoad(sky_lighting_previous, RAIN_RATE_CELL, 0);
+            var rate = 0.0;
+            if prev_meta.w > 0.5 && frame.delta_time > 1e-4 && frame.delta_time < 0.50 {
+                let prev_rs = textureLoad(sky_lighting_previous, RAIN_STATE_CELL, 0);
+                let d_cloud = abs(next_rs.x - prev_rs.x) / frame.delta_time;
+                rate = clamp(d_cloud * 6.0, 0.0, 1.0);
+            }
+            textureStore(sky_lighting, cell, vec4(rate, 0.0, 0.0, 1.0));
         } else if all(cell == FOG_PARAMS_A_CELL) || all(cell == FOG_PARAMS_B_CELL) || all(cell == FOG_PARAMS_C_CELL) {
             // Precompute physical boundary-layer Rayleigh + Köhler hygroscopic Mie aerosol parameters
             // once per frame (hoisted out of full-res composite.wgsl & half-res fog_scattering.wgsl).
+            let rs = compute_rain_state();
+            let r_fog = rs.y;
             let cw = regional_cloud_weather();
             let temp = clamp(cw.x, 0.0, 1.0);
             let humidity = clamp(cw.y, 0.0, 1.0);
@@ -633,7 +686,7 @@ fn compute(input: ComputeInput) {
                 dry_air,
             );
             let base_rayleigh = mix(mix(0.00036, 0.00048, cool_air), 0.00025, dry_air);
-            let rayleigh = rayleigh_tint * mix(base_rayleigh * (1.0 + 0.38 * humidity * temp), 0.00048, frame.rain);
+            let rayleigh = rayleigh_tint * mix(base_rayleigh * (1.0 + 0.38 * humidity * temp), 0.00048, r_fog);
 
             // Diurnal boundary-layer inversion (thicker stable mist at night/twilight, mixed-out at noon)
             // plus Köhler hygroscopic aerosol swelling with relative humidity.
@@ -641,24 +694,30 @@ fn compute(input: ComputeInput) {
             let civil_twi = smoothstep(-0.14, -0.02, sun_y) * (1.0 - smoothstep(0.02, 0.14, sun_y));
             let inversion = mix(0.00012, 0.0029, sp.night) + 0.0021 * (sp.dawn + sp.dusk) + 0.0011 * civil_twi;
             let kohler_rh = clamp(humidity * 1.18, 0.0, 1.0);
-            let swell_mie = 0.00052 * (kohler_rh * kohler_rh) * (1.0 - 0.62 * sp.day * (1.0 - frame.rain));
+            let swell_mie = 0.00052 * (kohler_rh * kohler_rh) * (1.0 - 0.62 * sp.day * (1.0 - r_fog));
             let overcast_mist = 0.00024 * smoothstep(0.55, 0.92, cloud_cover) * (0.35 + 0.65 * kohler_rh);
-            let mie = mix(inversion + swell_mie + overcast_mist, select(0.018, 0.012, frame.precipitation == 2u), frame.rain);
+            // During rain, keep Mie focused on Köhler-swollen boundary-layer splash mist (42m scale height)
+            // while the dedicated full-troposphere precipitation column handles rainfall up to CLOUD_BASE.
+            let rain_bl_mist = select(0.0055, 0.0042, frame.precipitation == 2u) * (1.0 + 0.35 * effective_thunder());
+            let mie = mix(inversion + swell_mie + overcast_mist, rain_bl_mist, r_fog);
 
             if all(cell == FOG_PARAMS_A_CELL) {
                 textureStore(sky_lighting, cell, vec4(rayleigh * 1024.0, mie * 1024.0));
             } else if all(cell == FOG_PARAMS_B_CELL) {
-                let mie_scattering = mie * mix(0.90, 0.58, frame.rain);
-                let desert_dust = dry_air * smoothstep(0.48, 0.95, weather_wind()) * (1.0 - frame.rain) * 0.0022;
-                let dawn_mist = (sp.dawn + 0.45 * civil_twi) * (1.0 - sp.day) * (1.0 - 0.65 * frame.rain)
+                // Pure water droplets have ~0.99 visible single-scattering albedo (never 0.58 soot);
+                // keep rain mist luminous silver-grey under overcast skies.
+                let mie_scattering = mie * mix(0.90, 0.94, r_fog);
+                let desert_dust = dry_air * smoothstep(0.48, 0.95, weather_wind()) * (1.0 - r_fog) * 0.0022;
+                let dawn_mist = (sp.dawn + 0.45 * civil_twi) * (1.0 - sp.day) * (1.0 - 0.65 * r_fog)
                     * smoothstep(0.18, 0.65, humidity) * 0.0048;
                 let evening_glow = 0.26 * smoothstep(-0.08, 0.0, sun_y) * (1.0 - smoothstep(0.02, 0.14, sun_y));
                 textureStore(sky_lighting, cell, vec4(mie_scattering * 1024.0, desert_dust * 1024.0, dawn_mist * 1024.0, evening_glow));
             } else {
                 let sun_twilight = smoothstep(-0.16, -0.04, sun_y) * (1.0 - smoothstep(0.02, 0.16, sun_y));
                 let y_start = frame.camera_position.y - 63.0;
+                let mie_h = mix(15.0, 42.0, r_fog);
                 let p0_rayleigh = exp(-max(y_start - 24.0, 0.0) * (1.0 / 54.0));
-                let p0_mie = exp(-max(y_start - 5.0, 0.0) * (1.0 / 15.0));
+                let p0_mie = exp(-max(y_start - 5.0, 0.0) / mie_h);
                 let prev_forest = textureLoad(sky_lighting_previous, FOREST_FOG_CELL, 0);
                 let fh = select(16.0, max(prev_forest.y, 10.0), prev_forest.w > 0.5);
                 let p0_forest = exp(-max(y_start - 8.0, 0.0) / fh);

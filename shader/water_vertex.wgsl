@@ -1,18 +1,6 @@
 override waving_foliage: bool = true;
-override temporal_aa: bool = true;
 
 const INV_TAU: f32 = 0.159154943;
-
-const HALTON_JITTER = array<vec2<f32>, 8>(
-    vec2( 0.00000, -0.15000),
-    vec2(-0.22500,  0.15000),
-    vec2( 0.22500, -0.35000),
-    vec2(-0.33750, -0.05000),
-    vec2( 0.11250,  0.25000),
-    vec2(-0.11250, -0.25000),
-    vec2( 0.33750,  0.05000),
-    vec2(-0.39375,  0.35000),
-);
 
 // Zero-trig C1-continuous polynomial sine/cosine (cubic triangle wave, 0 SFU ops).
 fn fast_sin(rad: f32) -> f32 {
@@ -26,7 +14,7 @@ fn fast_cos(rad: f32) -> f32 {
 }
 
 fn wave_position(input: VertexInput) -> vec3<f32> {
-    if frame.dimension != 0 || (input.fluid == 0u && input.material == 0u) {
+    if frame.dimension != 0 || (input.fluid == 0u && (input.material == 0u || input.material > 7u)) {
         return input.position;
     }
     let world = input.position + frame.camera_position;
@@ -189,17 +177,8 @@ fn wave_position(input: VertexInput) -> vec3<f32> {
     return input.position;
 }
 
-// Pack rendering uses an unjittered camera. Offset the block raster in its
-// image plane, at constant clip depth, using an 8-sample Halton(2, 3) sequence.
+// Horizon handles native camera Halton(2, 3) TAA jitter via [frame] jitter = "temporal_aa",
+// supersampling terrain, entities, water, and foliage uniformly without per-vertex matrix math.
 fn vertex(input: VertexInput) -> vec3<f32> {
-    let position = wave_position(input);
-    if !temporal_aa || input.fluid == 1u { return position; }
-    let jitter_scale = select(1.0, 0.55, input.material >= 1u && input.material <= 7u);
-    let view_z = frame.view[0].z * position.x + frame.view[1].z * position.y
-        + frame.view[2].z * position.z + frame.view[3].z;
-    let clip_w = frame.projection[2].w * view_z + frame.projection[3].w;
-    let ndc = (HALTON_JITTER[frame.frame_index & 7u] * jitter_scale) * vec2(2.0, -2.0) / max(frame.resolution, vec2(1.0));
-    let ox = frame.projection_inverse[0].x * ndc.x * clip_w;
-    let oy = frame.projection_inverse[1].y * ndc.y * clip_w;
-    return position + frame.view_inverse[0].xyz * ox + frame.view_inverse[1].xyz * oy;
+    return wave_position(input);
 }

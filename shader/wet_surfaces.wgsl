@@ -32,7 +32,7 @@ fn rain_splash_slope(world_xz: vec2<f32>, scale: f32, speed: f32, seed: vec2<f32
     let fade = om_phase * om_phase * smoothstep(0.0, 0.08, phase);
     let primary = sin((dist - radius) * 40.0) * exp(-dr1 * dr1);
     let capillary = 0.45 * sin((dist - radius * 0.72) * 62.0) * exp(-dr2 * dr2);
-    return delta / max(dist, 0.02) * ((primary + capillary) * fade * 0.14);
+    return delta / max(dist, 0.02) * ((primary + capillary) * fade * 0.19);
 }
 
 fn apply_wet_surface(input: MaterialInput, normal: vec3<f32>, porosity: f32) -> WetSurface {
@@ -45,7 +45,8 @@ fn apply_wet_surface(input: MaterialInput, normal: vec3<f32>, porosity: f32) -> 
     var film = 0.0;
     var wet_normal = normal;
 
-    if frame.wetness <= 0.0 || frame.temperature < 0.15
+    let smooth_wet = rain_wet();
+    if smooth_wet <= 0.001 || frame.temperature < 0.15
         || frame.downfall <= 0.0 || input.normal.y < 0.95 || input.light.y < 0.72 {
         return WetSurface(darkening, film, wet_normal);
     }
@@ -59,7 +60,7 @@ fn apply_wet_surface(input: MaterialInput, normal: vec3<f32>, porosity: f32) -> 
     let puddle_field = 0.70 * broad + 0.30 * detail;
 
     let exposure = smoothstep(0.72, 0.96, input.light.y);
-    let wet = frame.wetness * exposure;
+    let wet = smooth_wet * exposure;
     let pool_lo = mix(0.45, 0.51, porosity);
     let pool_hi = pool_lo + 0.055;
     let wet_rim = smoothstep(pool_lo - 0.12, pool_lo + 0.01, puddle_field) * wet;
@@ -82,7 +83,7 @@ fn apply_wet_surface(input: MaterialInput, normal: vec3<f32>, porosity: f32) -> 
             + rain_splash_slope(world.xz, 1.85, 1.62, vec2(17.3, 9.1))
             + rain_splash_slope(world.xz, 2.35, 1.12, vec2(-11.4, 23.7)) * 0.65;
         let ripple = normalize(vec3(wind_slope.x + splash.x, 1.0, wind_slope.y + splash.y));
-        wet_normal = normalize(mix(wet_normal, ripple, 0.36 * rain_film * frame.rain));
+        wet_normal = normalize(mix(wet_normal, ripple, 0.46 * rain_film * frame.rain));
     }
     return WetSurface(darkening, film, wet_normal);
 }

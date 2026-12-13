@@ -58,6 +58,12 @@ fn build_half_res_guide(uv: vec2<f32>, depth: f32, depth_grad: f32, ray_length: 
     return HalfResGuide(size, inv_size, corner, frac, depths, best_cell, best_rel_diff, all_match);
 }
 
+const LAVA_BOUNDARY_PROBES = array<vec2<f32>, 12>(
+    vec2( 0.20,  0.00), vec2(-0.20,  0.00), vec2( 0.00,  0.20), vec2( 0.00, -0.20),
+    vec2( 0.54,  0.00), vec2(-0.54,  0.00), vec2( 0.00,  0.54), vec2( 0.00, -0.54),
+    vec2( 0.51,  0.51), vec2(-0.51,  0.51), vec2( 0.51, -0.51), vec2(-0.51, -0.51),
+);
+
 // Physical thermal boundary-layer chilling where molten lava contacts solid blocks:
 // Probes 12 points in the 3D lava tangent plane against scene_depth & surface_data to detect
 // shores, islands, pillars, cave walls, and lavafall contacts (rejecting foreground/overhead
@@ -77,16 +83,10 @@ fn lava_boundary_cooling(uv: vec2<f32>, center: vec3<f32>, distance: f32, normal
     let depth_size = vec2<i32>(textureDimensions(scene_depth));
     let depth_f = vec2<f32>(depth_size);
 
-    const PROBES = array<vec2<f32>, 12>(
-        vec2( 0.20,  0.00), vec2(-0.20,  0.00), vec2( 0.00,  0.20), vec2( 0.00, -0.20),
-        vec2( 0.54,  0.00), vec2(-0.54,  0.00), vec2( 0.00,  0.54), vec2( 0.00, -0.54),
-        vec2( 0.51,  0.51), vec2(-0.51,  0.51), vec2( 0.51, -0.51), vec2(-0.51, -0.51),
-    );
-
     var min_d = 1e4;
     var hits = 0u;
     for (var i = 0u; i < 12u; i += 1u) {
-        let off = PROBES[i];
+        let off = LAVA_BOUNDARY_PROBES[i];
         let probe_v = c_v + t_v * off.x + b_v * off.y + n_v * 0.04;
         let clip = frame.projection * vec4(probe_v, 1.0);
         if clip.w <= 0.05 {
@@ -209,10 +209,36 @@ fn terrain_effects(input: PostInput, position: vec3<f32>, distance: f32, guide: 
                 ao = textureLoad(contact_visibility, guide.best_cell, 0);
             }
         }
-        // Only fetch gi_history.a when distant shadows (>= 24m) actually consume it.
+        // Depth-aware 2x2 bilateral upsample of gi_history.a (reusing HalfResGuide with 1 single
+        // static textureLoad call site -> 0 extra depth loads, 0 extra static reads, crisp 1.0x edges).
         var temp_shadow = 0.0;
         if need_shadow && distance >= 24.0 {
-            temp_shadow = unpack_u32_vec4(textureLoad(gi_history, guide.best_cell, 0)).a;
+            let gi_max = guide.size - 1;
+            let inv_d = 1.0 / max(input.depth, 1e-8);
+            var sh_sum = 0.0;
+            var w_sum = 0.0;
+            var best_sh = 0.0;
+            var best_d = 1e30;
+            for (var tap = 0u; tap < 4u; tap += 1u) {
+                let off = vec2<i32>(i32(tap & 1u), i32(tap >> 1u));
+                let cell = clamp(guide.corner + off, vec2(0), gi_max);
+                let sh = unpack_u32_vec4(textureLoad(gi_history, cell, 0)).a;
+                let bw = select(1.0 - guide.frac.x, guide.frac.x, off.x == 1)
+                    * select(1.0 - guide.frac.y, guide.frac.y, off.y == 1);
+                var w = bw;
+                if !guide.all_match {
+                    let td = guide.depths[tap];
+                    let rel = select(abs(td - input.depth) * inv_d, 1e6, td <= 0.0);
+                    if rel < best_d {
+                        best_d = rel;
+                        best_sh = sh;
+                    }
+                    w *= 1.0 - smoothstep(0.0, 0.08, rel);
+                }
+                sh_sum += sh * w;
+                w_sum += w;
+            }
+            temp_shadow = select(best_sh, sh_sum / max(w_sum, 1e-5), w_sum > 0.01);
         }
         let dir_ss = select(0.0, select(ao.b, temp_shadow, distance >= 24.0), need_shadow);
         if need_ao || dir_ss > 0.005 {

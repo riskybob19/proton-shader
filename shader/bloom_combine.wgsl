@@ -1,5 +1,5 @@
 override bloom_strength: f32 = 0.14;
-override cas_strength: f32 = 0.45;
+override cas_strength: f32 = 1.0;
 override underwater_distortion: f32 = 0.5;
 override heat_distortion: f32 = 0.65;
 override sun_lens_halo: f32 = 0.45;
@@ -132,37 +132,45 @@ fn atmospheric_heat_distortion(uv: vec2<f32>, depth: f32, center_sample: vec4<f3
     return HeatResult(max(out_color * scint, vec3(0.0)), heat_uv, turb);
 }
 
-// 5-tap AMD FidelityFX Contrast-Adaptive Sharpening (zero extra render passes)
-// restores crisp pixel-art texture detail after TAA without ringing.
+// 5-tap Perceptual HDR AMD FidelityFX RCAS (zero extra render passes):
+// operates in Reinhard perceptual space with a contrast-scaled anti-ringing margin so
+// 16x16 pixel-art peaks/valleys actually sharpen crisp after TAA without haloing on silhouettes.
 fn cas_sharpen(pixel: vec2<i32>, size: vec2<i32>, center: vec3<f32>) -> vec3<f32> {
     if cas_strength <= 0.001 {
         return center;
     }
-    let n = textureLoad(taa_history, clamp(pixel + vec2(0, -1), vec2(0), size - 1), 0).rgb;
-    let s = textureLoad(taa_history, clamp(pixel + vec2(0, 1), vec2(0), size - 1), 0).rgb;
-    let w = textureLoad(taa_history, clamp(pixel + vec2(-1, 0), vec2(0), size - 1), 0).rgb;
-    let e = textureLoad(taa_history, clamp(pixel + vec2(1, 0), vec2(0), size - 1), 0).rgb;
+    let c_tm = bc_reinhard(center);
+    let n_tm = bc_reinhard(textureLoad(taa_history, clamp(pixel + vec2(0, -1), vec2(0), size - 1), 0).rgb);
+    let s_tm = bc_reinhard(textureLoad(taa_history, clamp(pixel + vec2(0, 1), vec2(0), size - 1), 0).rgb);
+    let w_tm = bc_reinhard(textureLoad(taa_history, clamp(pixel + vec2(-1, 0), vec2(0), size - 1), 0).rgb);
+    let e_tm = bc_reinhard(textureLoad(taa_history, clamp(pixel + vec2(1, 0), vec2(0), size - 1), 0).rgb);
 
-    // Map HDR luminance into perceptual [0, 1] before computing CAS contrast weight
-    // so sharpening stays active on sunlit snow, bright stone, and clouds (HDR > 2.0).
-    // Since x / (1 + x) is strictly monotonic for x >= 0, compute min/max first (2 divs vs 5).
-    let l_c = max(dot(center, frame.luminance), 0.0);
-    let l_n = max(dot(n, frame.luminance), 0.0);
-    let l_s = max(dot(s, frame.luminance), 0.0);
-    let l_w = max(dot(w, frame.luminance), 0.0);
-    let l_e = max(dot(e, frame.luminance), 0.0);
-    let raw_min = min(l_c, min(min(l_n, l_s), min(l_w, l_e)));
-    let raw_max = max(l_c, max(max(l_n, l_s), max(l_w, l_e)));
-    let l_min = raw_min / (1.0 + raw_min);
-    let l_max = raw_max / (1.0 + raw_max);
+    let l_c = max(dot(c_tm, frame.luminance), 0.0);
+    let l_n = max(dot(n_tm, frame.luminance), 0.0);
+    let l_s = max(dot(s_tm, frame.luminance), 0.0);
+    let l_w = max(dot(w_tm, frame.luminance), 0.0);
+    let l_e = max(dot(e_tm, frame.luminance), 0.0);
+    let l_min = min(l_c, min(min(l_n, l_s), min(l_w, l_e)));
+    let l_max = max(l_c, max(max(l_n, l_s), max(l_w, l_e)));
 
-    // Adaptive weight peaks on medium-contrast detail and backs off on high-contrast edges.
+    // Adaptive weight peaks on medium-contrast texture detail and backs off on high-contrast silhouettes.
+    // Maps cas_strength in [0..2.0]: 1.0 -> -0.165 (crisp), 2.0 -> -0.215 (ultra-sharp).
+    let s_norm = clamp(cas_strength, 0.0, 2.0);
+    let peak_w = select(
+        mix(0.165, 0.215, s_norm - 1.0),
+        mix(0.0, 0.165, s_norm),
+        s_norm <= 1.0,
+    );
     let amp = clamp(min(l_min, 1.0 - l_max) / max(l_max, 1e-4), 0.0, 1.0);
-    let weight = -sqrt(amp) * mix(0.0, 0.14, clamp(cas_strength, 0.0, 1.0));
-    let sharpened = (center + weight * (n + s + w + e)) / max(1.0 + 4.0 * weight, 1e-4);
-    let low = min(center, min(min(n, s), min(w, e)));
-    let high = max(center, max(max(n, s), max(w, e)));
-    return clamp(sharpened, max(low, vec3(0.0)), high);
+    let weight = -sqrt(amp) * peak_w;
+    let sharpened = (c_tm + weight * (n_tm + s_tm + w_tm + e_tm)) / max(1.0 + 4.0 * weight, 0.08);
+    let low = min(c_tm, min(min(n_tm, s_tm), min(w_tm, e_tm)));
+    let high = max(c_tm, max(max(n_tm, s_tm), max(w_tm, e_tm)));
+    // Controlled overshoot margin lets local 16x16 texel peaks/valleys sharpen instead of
+    // clamping back to the TAA-softened center, while flat areas (span=0) stay noise-free.
+    let margin = (high - low) * (0.28 * s_norm);
+    let out_tm = clamp(sharpened, max(low - margin, vec3(0.0)), min(high + margin, vec3(0.9999)));
+    return bc_reinhard_inv(out_tm);
 }
 
 fn bc_reinhard(rgb: vec3<f32>) -> vec3<f32> {
@@ -579,7 +587,7 @@ fn post(input: PostInput) -> vec4<f32> {
     let out_w = select(size_f.x, 1.0 / duv_x, duv_x > 1e-6);
     let out_h = select(size_f.y, 1.0 / duv_y, duv_y > 1e-6);
     let upscale_ratio = max(out_w / max(size_f.x, 1.0), out_h / max(size_f.y, 1.0));
-    let is_upscaling = upscale_ratio > 1.04;
+    let is_upscaling = upscale_ratio > 1.04 && spatial_upscaler != 4u;
     let is_downscaling = upscale_ratio < 0.96;
 
     // Always index taa_history via normalized input.uv (never display-space input.pixel!)
@@ -647,33 +655,75 @@ fn post(input: PostInput) -> vec4<f32> {
 
     let near_glow = textureSampleLevel(bloom_near, linear_sampler, sample_uv, 0.0).rgb;
     let wide_glow = textureSampleLevel(bloom_wide, linear_sampler, sample_uv, 0.0).rgb;
-    let far_glow = textureSampleLevel(bloom_far, linear_sampler, sample_uv, 0.0).rgb;
-    let halo_glow = 0.45 * wide_glow + 0.55 * far_glow;
-    // Small-angle forward-scatter atmospheric veil above water + Jaffe-McGlamery
-    // underwater optical PSF, driven directly by full-res taa_history.a linear distance.
-    if frame.dimension == 0 {
-        if frame.eye_in == 0u && input.depth > 0.0 && fog_strength > 0.0 {
-            let lin_dist = select(length(view_position(input.uv, input.depth)), center_sample.a, center_sample.a > 0.0);
-            let sky_open = smoothstep(0.05, 0.55, frame.eye_light_smooth.y);
-            let day_mask = smoothstep(-0.04, 0.18, frame.sun_direction.y);
-            let air_ext = mix(0.0020 + 0.0018 * frame.wetness, 0.013, frame.rain) * fog_strength * sky_open;
-            let scatter_frac = clamp(1.0 - exp(-lin_dist * air_ext), 0.0, 1.0);
-            let luma_guard = smoothstep(0.015, 0.14, dot(resolved, frame.luminance));
-            let veil_w = (scatter_frac * scatter_frac) * 0.085 * day_mask * luma_guard;
-            resolved = mix(resolved, halo_glow, veil_w);
-        } else if submerged {
-            let uw_dist = select(
-                select(max(frame.render_distance, 32.0), length(view_position(sample_uv, input.depth)), input.depth > 0.0),
-                center_sample.a,
-                center_sample.a > 0.0,
-            );
-            let uw_opacity = clamp(1.0 - exp(-min(uw_dist, 64.0) * 0.085), 0.0, 1.0);
-            let psf_strength = mix(0.10, 0.26, clamp(underwater_distortion, 0.0, 1.0));
-            resolved = mix(resolved, halo_glow, uw_opacity * uw_opacity * psf_strength);
+    let ssms_tap = textureSampleLevel(bloom_ssms, linear_sampler, sample_uv, 0.0);
+    let ssms_glow = ssms_tap.rgb;
+    // Scene-luminance-adaptive glare factor from bloom_ssms.a (#20563): keeps night/rain
+    // emitter halos rich while preventing washout in bright sunlit snow or desert scenes.
+    let glare_adapt = clamp(1.18 - 0.65 * ssms_tap.a, 0.55, 1.18);
+
+    // Unthresholded, optical-depth-premultiplied 2-lobe APSF SSMS (Narasimhan & Nayar CVPR 2003):
+    // Shared air/underwater sampling path keeps static texture reads well under Horizon's 64-read cap.
+    if frame.dimension == 0 && (submerged || (frame.eye_in == 0u && fog_strength > 0.0)) {
+        let fog_a = textureSampleLevel(fog_scattering, linear_sampler, sample_uv, 0.0).a;
+        let fog_trans = select(1.0, clamp(fog_a, 0.01, 1.0), fog_a >= 0.0);
+        let recv_w = select(
+            select(0.0, 1.0 - fog_trans, input.depth > 0.0),
+            select(0.85, 1.0 - fog_trans, input.depth > 0.0),
+            submerged,
+        );
+        if recv_w > 0.015 {
+            let apsf_c = textureSampleLevel(ssms_core, linear_sampler, sample_uv, 0.0);
+            let apsf_s = textureSampleLevel(ssms_skirt, linear_sampler, sample_uv, 0.0);
+            if apsf_c.a > 0.005 {
+                let core_rad = apsf_c.rgb / max(apsf_c.a, 1e-4);
+                let skirt_rad = select(core_rad, apsf_s.rgb / max(apsf_s.a, 1e-4), apsf_s.a > 0.005);
+                if submerged {
+                    let uw_apsf = mix(core_rad, skirt_rad, smoothstep(0.2, 0.85, recv_w) * 0.65);
+                    let psf_strength = mix(0.12, 0.28, clamp(underwater_distortion, 0.0, 1.0));
+                    resolved = mix(resolved, uw_apsf, recv_w * recv_w * psf_strength);
+                } else {
+                    let sky_open = smoothstep(0.04, 0.55, frame.eye_light_smooth.y);
+                    let tau = -log(fog_trans);
+                    // Heavy-tailed APSF: shifts energy into the wide skirt as optical depth grows;
+                    // large raindrops (g ~ 0.85) keep a tighter core than fine mist (g ~ 0.65).
+                    let skirt_mix = smoothstep(0.15, 1.50, tau) * mix(0.66, 0.48, frame.rain);
+                    let skirt_chroma = mix(vec3(1.04, 1.00, 0.94), vec3(1.0), frame.rain);
+                    let apsf_rad = mix(core_rad, skirt_rad * skirt_chroma, skirt_mix);
+                    let apsf_strength = mix(0.14, 0.28, frame.rain) * sky_open;
+                    let apsf_w = clamp(recv_w * sqrt(recv_w) * apsf_strength, 0.0, 0.32);
+                    resolved = mix(resolved, apsf_rad, apsf_w);
+                }
+            }
         }
+        if !submerged {
+            let day_mask = smoothstep(-0.04, 0.18, frame.sun_direction.y);
+            let night_rain = clamp((1.0 - day_mask) * 0.80 + frame.rain * 0.85 + frame.wetness * 0.30, 0.0, 1.0);
+            let rain_mist_gain = 1.0 + 0.85 * frame.rain + 0.40 * effective_thunder() + 0.25 * frame.wetness;
+            // Night & rain emitter aureole (APSF): additive forward-scatter halo around torches,
+            // lanterns, campfires, and lava in rain/fog without lifting unlit night black.
+            let emitter_veil = (0.16 + 0.28 * recv_w) * night_rain * rain_mist_gain * clamp(fog_strength, 0.0, 1.5) * glare_adapt;
+            resolved += (0.42 * wide_glow + 0.58 * ssms_glow) * emitter_veil;
+        }
+    } else if frame.dimension == -1 && fog_strength > 0.0 {
+        // Subtle volcanic haze halation around lava seas and glowstone in the Nether.
+        resolved += (0.60 * ssms_glow + 0.40 * wide_glow) * (0.065 * clamp(fog_strength, 0.0, 1.5) * glare_adapt);
     }
+    // Soft-knee multi-scale glare (glare_adapt prevents washout in bright scenes while
+    // keeping dark foreground shadows 100% free of sky veiling glare).
     let uw_bloom_boost = select(1.0, 1.35, submerged);
-    let multi_bloom = 0.42 * near_glow + 0.34 * wide_glow + 0.24 * far_glow;
-    let lens_halo = physical_sun_halo(sample_uv, frame.resolution.x / max(frame.resolution.y, 1.0));
-    return vec4(resolved + bloom_strength * uw_bloom_boost * multi_bloom + lens_halo, 1.0);
+    let multi_bloom = 0.44 * near_glow + 0.40 * wide_glow + 0.16 * ssms_glow;
+    let bloom_add = multi_bloom * (bloom_strength * uw_bloom_boost * glare_adapt);
+
+    // Subtle Kodak-style optical film halation: long-wavelength red-orange emulsion
+    // back-scatter tightly hugging high-energy emitters, lava, and sun-backlit edges.
+    let hal_src = max(0.65 * near_glow + 0.35 * wide_glow - vec3(0.35), vec3(0.0));
+    let hal_luma = dot(hal_src, frame.luminance);
+    let halation = vec3(
+        hal_src.r * 0.88 + hal_luma * 0.24,
+        hal_src.g * 0.24 + hal_src.r * 0.13,
+        hal_src.b * 0.03,
+    ) * (0.16 * bloom_strength * glare_adapt);
+
+    let lens_halo = physical_sun_halo(sample_uv, frame.resolution.x / max(frame.resolution.y, 1.0)) * glare_adapt;
+    return vec4(resolved + bloom_add + halation + lens_halo, 1.0);
 }

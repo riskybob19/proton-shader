@@ -55,14 +55,13 @@ fn unpack_u32_vec4(raw: vec4<u32>) -> vec4<f32> {
     return unpack4x8unorm(raw.x);
 }
 
-// Camera-rotation-locked, translation-free world ray for sky & clouds:
-// Taking the difference between two unprojected depths cancels 100% of bobView
-// eye translation while keeping the exact same camera rotation as terrain.
-fn sky_world_ray(ndc: vec2<f32>) -> vec3<f32> {
-    let p_near = frame.projection_inverse * vec4(ndc, 0.5, 1.0);
-    let p_far = frame.projection_inverse * vec4(ndc, 0.01, 1.0);
-    let view_dir = p_far.xyz / p_far.w - p_near.xyz / p_near.w;
-    return normalize((frame.view_inverse * vec4(view_dir, 0.0)).xyz);
+// Unjittered camera-relative world position from reversed-Z depth under [frame] jitter:
+// subtracts frame.jitter from clip xy before projection_inverse so motion vectors stay jitter-free.
+fn view_position_unjittered(uv: vec2<f32>, depth: f32) -> vec3<f32> {
+    let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0) - frame.jitter;
+    let v = frame.projection_inverse * vec4(ndc, depth, 1.0);
+    let view_pos = v.xyz / max(abs(v.w), 1e-6) * select(-1.0, 1.0, v.w >= 0.0);
+    return (frame.view_inverse * vec4(view_pos, 1.0)).xyz;
 }
 
 fn hg_phase(cosine: f32, anisotropy: f32) -> f32 {
@@ -167,6 +166,8 @@ const GROUND_ALBEDO_CELL = vec2(6, SKY_LIGHT_ROW);
 const FOG_PARAMS_A_CELL = vec2(7, SKY_LIGHT_ROW);
 const FOG_PARAMS_B_CELL = vec2(8, SKY_LIGHT_ROW);
 const FOG_PARAMS_C_CELL = vec2(9, SKY_LIGHT_ROW);
+const RAIN_STATE_CELL = vec2(10, SKY_LIGHT_ROW);
+const RAIN_RATE_CELL = vec2(11, SKY_LIGHT_ROW);
 
 // Approximate pigment filtering along the longer diffuse paths within a canopy.
 // High-albedo canopies (e.g. cherry blossoms, pale oak) also experience stronger

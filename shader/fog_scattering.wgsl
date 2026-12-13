@@ -3,6 +3,11 @@ fn post(input: PostInput) -> vec4<f32> {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
     let depth = input.depth;
+    // Mark open-sky half-res texels with a -1.0 sentinel so composite.wgsl never blends
+    // empty sky scattering (vec3(0.0)) onto 1-pixel distant terrain silhouettes (black treetops).
+    if depth <= 0.0 && !use_underwater_fog() {
+        return vec4(0.0, 0.0, 0.0, -1.0);
+    }
     let position = fog_position(input.uv, depth);
     let ray_length = length(position);
     let distance = fog_distance(ray_length, depth);

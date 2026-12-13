@@ -479,9 +479,21 @@ fn terrain_specular(normal: vec3<f32>, view: vec3<f32>, no_l: f32, roughness: f3
     let lo_h = clamp(dot(frame.light_direction, half_dir), 0.0, 1.0);
     let om = 1.0 - lo_h;
     let om2 = om * om;
-    var fresnel = mix(f0, vec3(1.0), om2 * om2 * om);
+    // Roughness-attenuated dielectric Fresnel + micro-cavity grazing occlusion:
+    // smooth surfaces (wet puddles, glass, ice, polished stone, gems) retain full crisp
+    // grazing Fresnel -> 1.0, while rough matte/porous surfaces (grass, dirt, cobble, raw
+    // wood, wool) suppress coherent white grazing mirror glare so textures stay saturated.
+    let smooth_f = clamp(1.0 - roughness, 0.0, 1.0);
+    let sf3 = smooth_f * smooth_f * smooth_f;
+    let f_graze = mix(f0, vec3(1.0), sf3);
+    var fresnel = mix(f0, f_graze, om2 * om2 * om);
+    var rough_dielectric_atten = mix(1.0, 0.22, smoothstep(0.32, 0.82, roughness));
     if conductor >= 230u && conductor <= 237u {
-        fresnel = conductor_fresnel(conductor, lo_h) * albedo;
+        // Born & Wolf (n, k) already gives the exact physical conductor reflectance spectrum;
+        // modulate only gently by texture luminance variation instead of squaring albedo.
+        let tex_var = clamp(0.65 + 0.45 * sqrt(max(max(albedo.r, max(albedo.g, albedo.b)), 0.0)), 0.65, 1.10);
+        fresnel = conductor_fresnel(conductor, lo_h) * tex_var;
+        rough_dielectric_atten = 1.0;
     }
 
     let alpha = max(0.014, roughness);
@@ -495,31 +507,39 @@ fn terrain_specular(normal: vec3<f32>, view: vec3<f32>, no_l: f32, roughness: f3
     let e_ss = 1.0 - alpha * (0.28 + 0.22 * (1.0 - no_v)) * (1.0 - 0.35 * alpha);
     let f_avg = select(f0, albedo, conductor >= 230u && conductor <= 237u);
     let multi_scatter = 1.0 + f_avg * ((1.0 - e_ss) / max(e_ss, 0.25));
-    return min(fresnel * multi_scatter * (no_l * distribution * visibility), vec3(4.0));
+    return min(fresnel * multi_scatter * (no_l * distribution * visibility * rough_dielectric_atten), vec3(12.0));
 }
 
 // Screen-space tangent-plane light-gradient projection: estimates local torch and skylight
 // incidence from precomputed screen derivatives (zero extra texture fetches).
+// Micro-relief directional lightmap modulation: illuminates auto-bump / LabPBR normal
+// perturbations (shading_normal - geom_normal) along the tangent-plane lightmap gradient.
+// Centered strictly at 1.0 with smooth gradient-energy fade so flat faces never exhibit
+// quad-diagonal brightness cliffs where per-vertex light gradients cross zero.
 fn directional_lightmap_mul(pos_dx: vec3<f32>, pos_dy: vec3<f32>,
-    lm_dx: vec2<f32>, lm_dy: vec2<f32>, normal: vec3<f32>, light_levels: vec2<f32>) -> vec2<f32> {
+    lm_dx: vec2<f32>, lm_dy: vec2<f32>, shading_normal: vec3<f32>,
+    geom_normal: vec3<f32>, light_levels: vec2<f32>) -> vec2<f32> {
+    let dn = shading_normal - geom_normal;
+    if dot(dn, dn) <= 1e-6 {
+        return vec2(1.0);
+    }
     var factor = vec2(1.0);
-    if light_levels.x > 0.10 {
+    if light_levels.x > 0.08 {
         let g = pos_dx * lm_dx.x + pos_dy * lm_dy.x;
         let g2 = dot(g, g);
-        if g2 > 1e-10 {
-            let ndl = clamp(dot(g * inverseSqrt(g2), normal), -0.6, 1.0);
-            let wrap = 0.56 + 0.44 * ndl;
-            let boost = clamp(wrap * (1.12 - 0.16 * light_levels.x), 0.74, 1.18);
-            factor.x = mix(1.0, boost, smoothstep(0.10, 0.35, light_levels.x));
+        let g_w = smoothstep(1e-7, 1e-4, g2) * smoothstep(0.08, 0.30, light_levels.x);
+        if g_w > 0.001 {
+            let relief = clamp(dot(g * inverseSqrt(max(g2, 1e-10)), dn), -0.65, 0.65);
+            factor.x = 1.0 + 0.42 * g_w * relief;
         }
     }
     if light_levels.y > 0.03 {
         let g = pos_dx * lm_dx.y + pos_dy * lm_dy.y;
         let g2 = dot(g, g);
-        if g2 > 1e-10 {
-            let ndl = clamp(dot(g * inverseSqrt(g2), normal), -0.6, 1.0);
-            let wrap = 0.68 + 0.32 * ndl;
-            factor.y = clamp(wrap * (1.10 - 0.12 * light_levels.y), 0.78, 1.20);
+        let g_w = smoothstep(1e-7, 1e-4, g2) * smoothstep(0.03, 0.25, light_levels.y);
+        if g_w > 0.001 {
+            let relief = clamp(dot(g * inverseSqrt(max(g2, 1e-10)), dn), -0.65, 0.65);
+            factor.y = 1.0 + 0.30 * g_w * relief;
         }
     }
     return factor;
@@ -763,11 +783,7 @@ fn material(input: MaterialInput) -> Surface {
         uv_dy = dpdy(input.uv);
     }
     let dist_sq = dot(input.position, input.position);
-    let near_for_deriv = frame.dimension != 0 || dist_sq <= SHADOW_MAP_DIST_SQ;
-    var dir_lm_raw = vec2(1.0);
-    if near_for_deriv && dot(lm_dx, lm_dx) + dot(lm_dy, lm_dy) > 1e-10 {
-        dir_lm_raw = directional_lightmap_mul(pos_dx, pos_dy, lm_dx, lm_dy, input.normal, input.light);
-    }
+    let near_for_deriv = frame.dimension == 0 && dist_sq <= SHADOW_MAP_DIST_SQ;
     var bump_fw = 1.0;
     if frame.dimension == 0 && input.fluid == 0u && bump_strength > 0.0 && dist_sq < 576.0 {
         bump_fw = auto_bump_footprint(input.normal, pos_dx, pos_dy);
@@ -797,7 +813,7 @@ fn material(input: MaterialInput) -> Surface {
         let lava_bounce = vec3(1.0, 0.42, 0.16) * (0.09 * (0.5 - 0.5 * input.normal.y));
         let base_amb = (ambient_tint * clamp(0.24 + 0.35 * fog_luma, 0.28, 0.42) + lava_bounce) * mix(0.46, 1.0, ao);
         let ambient = (base_amb + vec3(1.5 * frame.night_vision) * ao) * directional;
-        let block = surface_blocklight(input.position, input.light, ao, directional) * dir_lm_raw.x;
+        let block = surface_blocklight(input.position, input.light, ao, directional);
         let glow = albedo * (0.65 * input.emission);
         let lit = (albedo / PI) * (ambient + block * 1.15) + glow;
         return surface_fog(vec4(lit, input.albedo.a), input.position);
@@ -811,7 +827,7 @@ fn material(input: MaterialInput) -> Surface {
         let end_no_l = clamp(dot(input.normal, end_light_dir), 0.0, 1.0);
         let end_sun_lit = vec3(1.15, 0.82, 0.96) * (terrain_lift(end_no_l, 0.35) * ao * ao * 0.95);
         let end_ambient = vec3(0.24, 0.18, 0.36) * (directional * ao);
-        let block = surface_blocklight(input.position, input.light, ao, directional) * dir_lm_raw.x;
+        let block = surface_blocklight(input.position, input.light, ao, directional);
         let glow = albedo * (0.65 * input.emission);
         let lit = (albedo / PI) * (end_sun_lit + end_ambient + block) + glow;
         return surface_fog(vec4(lit, input.albedo.a), input.position);
@@ -984,7 +1000,7 @@ fn material(input: MaterialInput) -> Surface {
     var emission = 0.0;
     let turf_sss = select(0.46, 0.48, turf_side);
     var subsurface = select(select(select(0.0, turf_sss, turf), 0.5, plant), min(tree_scattering, 1.0), leaves);
-    var sheen_amount = select(select(select(0.0, select(0.50, 0.38, turf_side), turf), select(0.48, 0.62, grass_blade), plant), 0.5, leaves);
+    var sheen_amount = select(select(select(0.0, select(0.18, 0.34, turf_side), turf), select(0.42, 0.52, grass_blade), plant), 0.45, leaves);
     let c_max = max(albedo.r, max(albedo.g, albedo.b));
     let masked_emitter = (input.tags & 64u) != 0u;
     let snow_and_ores = (input.tags & 32768u) != 0u;
@@ -993,9 +1009,19 @@ fn material(input: MaterialInput) -> Surface {
         value = sqrt(max(c_max, 0.0));
     }
     // Per-texel micro-roughness synthesis for vanilla textures: brighter texels carry
-    // slightly smoother specular response while darker mortar/crevices remain matte.
-    var smoothness = select(select(0.32 * smoothstep(0.22, 0.64, value), 0.0, plant),
-        select(0.46 * smoothstep(0.18, 0.54, value), 0.18 * smoothstep(0.22, 0.65, value), cherry_leaves), leaves);
+    // crisper specular response while darker mortar/crevices remain matte. For biome-tinted
+    // grass/leaves, drive variation from untinted sprite brightness so grazing sun sheen
+    // stays crisp across all biomes instead of flattening in darker grass biomes.
+    let raw_tex_max = max(input.albedo.r, max(input.albedo.g, input.albedo.b));
+    let tex_val = sqrt(max(raw_tex_max, 0.0));
+    // Physically grounded organic roughness: dry grass turf is a fibrous matte canopy
+    // (roughness 0.58..0.88, never glossy plastic in moonlight); leaves have a subtle waxy
+    // satin cuticle (roughness 0.41..0.81). Wet rain & dawn dew raise smoothness dynamically.
+    let turf_smooth = mix(0.06, 0.24, smoothstep(0.48, 0.84, tex_val));
+    let leaf_smooth = select(mix(0.10, 0.36, smoothstep(0.42, 0.80, tex_val)),
+        mix(0.06, 0.20, smoothstep(0.40, 0.78, tex_val)), cherry_leaves);
+    var smoothness = select(select(select(0.26 * smoothstep(0.24, 0.72, value), turf_smooth, turf), 0.0, plant),
+        leaf_smooth, leaves);
     // Magnus-Tetens morning dew sheen on sky-exposed grass, turf, and leaves at dawn
     // in above-freezing non-desert biomes; evaporates cleanly as the morning sun climbs.
     let night_age_near = fract(frame.day_time + 0.5);
@@ -1005,23 +1031,60 @@ fn material(input: MaterialInput) -> Surface {
             * smoothstep(0.72, 0.95, input.light.y) * (1.0 - 0.75 * frame.rain) * weather_humidity();
         smoothness = mix(smoothness, select(0.42, 0.52, leaves), dawn_dew * 0.55);
     }
-    let metal = (input.tags & 4u) != 0u;
+    let metal = (input.tags & 4u) != 0u || (input.material >= 10u && input.material <= 13u);
     let ice = (input.tags & 8u) != 0u;
     let glass = (input.tags & 16u) != 0u;
     let polished_stone = (input.tags & 32u) != 0u;
     let transparent_solid = (input.tags & 128u) != 0u;
+    let mat_id = input.material;
+    let is_fabric = mat_id == 14u;
+    let is_wood = mat_id == 15u;
+    let is_ceramic = mat_id == 16u && !polished_stone;
+    let is_masonry = mat_id == 17u;
+    let is_metal_ore = mat_id == 18u;
+    let is_gem_ore = mat_id == 19u;
     let c_min = min(albedo.r, min(albedo.g, albedo.b));
     let sat = (c_max - c_min) / max(c_max, 1e-4);
     var metallic = metal;
-    var reflectance = select(vec3(0.025), albedo, metal);
+    // LabPBR 1.3 dielectric F0: 0.04 for smooth minerals/plastics, 0.02 for fibrous
+    // matte organics (grass turf, plants), 0.025 for waxy leaf cuticles; metals override via Born & Wolf.
+    let base_f0 = select(select(0.04, 0.025, leaves), 0.02, turf || plant);
+    var reflectance = select(vec3(base_f0), albedo, metal);
     var conductor = 0u;
     var porosity = select(select(0.45, 0.68, turf), 0.05, metal || ice || glass || polished_stone || transparent_solid);
     var is_sand = false;
-    // Physical vanilla material-tag roughness, F0, and subsurface profiles.
+    // Physical LabPBR 1.3 Integrated PBR (IPBR) roughness, conductor Fresnel, F0, porosity & SSS profiles.
     if metal {
-        smoothness = mix(0.42, 0.84, smoothstep(0.12, 0.88, value));
+        if mat_id == 10u {
+            // Gold blocks & bells -> LabPBR 231 (Gold Au).
+            conductor = 231u;
+            smoothness = mix(0.56, 0.88, smoothstep(0.14, 0.88, value));
+        } else if mat_id == 11u {
+            // Copper & weathered/oxidized copper: green/teal carbonate patina is matte dielectric,
+            // while bare orange-copper texels use LabPBR 234 (Copper Cu).
+            let is_patina = albedo.g > albedo.r * 1.04 && albedo.b > albedo.r * 0.72;
+            if is_patina {
+                metallic = false;
+                conductor = 0u;
+                reflectance = vec3(0.04);
+                smoothness = mix(0.08, 0.22, smoothstep(0.15, 0.65, value));
+                porosity = 0.52;
+            } else {
+                conductor = 234u;
+                smoothness = mix(0.46, 0.84, smoothstep(0.12, 0.85, value));
+            }
+        } else if mat_id == 12u {
+            // Forged/dark metals (netherite, anvil, cauldron, hopper, chain, iron bars) -> LabPBR 235.
+            conductor = 235u;
+            smoothness = mix(0.34, 0.68, smoothstep(0.08, 0.65, value));
+        } else {
+            // Bright brushed iron -> LabPBR 230 (Iron Fe).
+            conductor = 230u;
+            smoothness = mix(0.50, 0.86, smoothstep(0.16, 0.88, value));
+        }
     } else if ice {
-        smoothness = 0.64 * smoothstep(0.38, 0.82, value);
+        smoothness = 0.66 * smoothstep(0.38, 0.82, value);
+        reflectance = vec3(0.02);
         subsurface = select(0.75, 0.85, input.translucent);
         sheen_amount = select(0.22, 0.35, input.translucent);
     } else if transparent_solid {
@@ -1031,34 +1094,95 @@ fn material(input: MaterialInput) -> Surface {
         subsurface = select(0.80, 0.82, is_honey);
         sheen_amount = select(0.40, 0.45, is_honey);
     } else if glass {
-        smoothness = 0.72;
+        smoothness = 0.74;
         reflectance = vec3(0.04);
         subsurface = 0.48;
     } else if polished_stone {
-        if sat > 0.48 && value > 0.28 {
-            // Gem blocks (amethyst, emerald, diamond) & glazed terracotta: crystal F0 + subtle SSS.
-            smoothness = mix(0.48, 0.84, smoothstep(0.15, 0.88, value));
-            reflectance = vec3(0.22);
-            if (albedo.b > albedo.g * 1.25 && albedo.r > albedo.g * 1.05) || (albedo.g > albedo.r * 1.25) {
-                subsurface = 0.38;
-                sheen_amount = 0.20;
+        if sat > 0.44 && value > 0.28 {
+            // Gem blocks (diamond F0=0.17, emerald/amethyst/lapis F0=0.06) & glazed terracotta.
+            let is_diamond = albedo.b > albedo.r * 1.15 && albedo.g > albedo.r * 1.15 && value > 0.52;
+            smoothness = mix(0.55, 0.88, smoothstep(0.15, 0.88, value));
+            reflectance = vec3(select(0.06, 0.17, is_diamond));
+            if !is_diamond && ((albedo.b > albedo.g * 1.20 && albedo.r > albedo.g * 1.02) || (albedo.g > albedo.r * 1.25)) {
+                subsurface = 0.36;
+                sheen_amount = 0.18;
             }
         } else if value < 0.24 {
             // Obsidian, blackstone & dark volcanic bricks: glassy fracture gloss.
-            smoothness = mix(0.20, 0.62, smoothstep(0.04, 0.24, value));
-            reflectance = vec3(0.035);
+            smoothness = mix(0.22, 0.64, smoothstep(0.04, 0.24, value));
+            reflectance = vec3(0.045);
         } else {
-            // Polished stone, quartz, calcite & wood planks: subtle marble SSS on white quartz/calcite.
-            smoothness = 0.48 * smoothstep(0.38, 0.82, value);
+            // Polished stone, quartz & calcite: LabPBR stone F0=0.05 + marble SSS on white quartz.
+            smoothness = 0.50 * smoothstep(0.36, 0.82, value);
+            reflectance = vec3(0.05);
             if sat < 0.14 && value > 0.78 {
                 subsurface = 0.26;
             }
+        }
+    } else if is_fabric {
+        // Wool, carpets, hay, sponges: ultra-matte high-porosity organic fabric + soft velvet sheen.
+        smoothness = mix(0.03, 0.07, smoothstep(0.15, 0.85, value));
+        reflectance = vec3(0.03);
+        porosity = 0.88;
+        sheen_amount = 0.32;
+    } else if is_wood {
+        // Wood planks, stripped logs, furniture: warm satin grain response (porous organic F0).
+        smoothness = mix(0.10, 0.28, smoothstep(0.18, 0.78, value));
+        reflectance = vec3(0.028);
+        porosity = 0.55;
+    } else if is_ceramic {
+        // Concrete, unglazed terracotta, clay, smooth sandstone: smooth matte mineral finish.
+        smoothness = mix(0.08, 0.20, smoothstep(0.15, 0.82, value));
+        reflectance = vec3(0.03);
+        porosity = 0.55;
+    } else if is_masonry {
+        // Bricks, cobble, deepslate, stone bricks, dirt/gravel: rough matte porous mineral F0.
+        smoothness = mix(0.05, 0.24, smoothstep(0.22, 0.72, value));
+        reflectance = vec3(0.025);
+        porosity = 0.62;
+    } else if is_metal_ore {
+        // Metallic ore veins (iron, gold, copper, ancient debris) inside rough matte host stone.
+        let is_gold_v = albedo.r > albedo.b * 1.65 && albedo.g > albedo.b * 1.35 && value > 0.45;
+        let is_copper_v = (albedo.r > albedo.b * 1.45 && albedo.g < albedo.r * 0.85 && value > 0.35)
+            || (albedo.g > albedo.r * 1.12 && albedo.b > albedo.r * 0.85 && sat > 0.22);
+        let is_iron_v = sat > 0.12 && albedo.r > albedo.b * 1.12 && value > 0.48 && !is_gold_v && !is_copper_v;
+        if is_gold_v || is_copper_v || is_iron_v {
+            let copper_patina = is_copper_v && albedo.g > albedo.r * 1.08;
+            if copper_patina {
+                smoothness = 0.18;
+                porosity = 0.50;
+            } else {
+                metallic = true;
+                conductor = select(select(230u, 234u, is_copper_v), 231u, is_gold_v);
+                reflectance = albedo;
+                smoothness = mix(0.56, 0.82, smoothstep(0.35, 0.85, value));
+                porosity = 0.08;
+            }
+        } else {
+            smoothness = mix(0.06, 0.24, smoothstep(0.18, 0.62, value));
+            porosity = 0.58;
+        }
+    } else if is_gem_ore {
+        // Gem/crystal ores (diamond, emerald, lapis, quartz): high-F0 crystal facets + subtle glint.
+        let gem_mask = smoothstep(0.32, 0.64, sat) * smoothstep(0.18, 0.45, value);
+        let is_quartz_v = sat < 0.16 && value > 0.72;
+        let facet = max(gem_mask, select(0.0, 1.0, is_quartz_v));
+        if facet > 0.15 {
+            let is_dia_v = albedo.b > albedo.r * 1.15 && albedo.g > albedo.r * 1.15 && value > 0.50;
+            reflectance = mix(vec3(0.04), vec3(select(0.06, 0.17, is_dia_v)), facet);
+            smoothness = mix(smoothness, 0.80, facet);
+            emission = max(emission, 0.035 * gem_mask);
+            porosity = mix(0.55, 0.06, facet);
+        } else {
+            smoothness = mix(0.06, 0.24, smoothstep(0.18, 0.62, value));
+            porosity = 0.58;
         }
     } else if !turf && !leaves && !plant && !snow_and_ores && value > 0.78 && sat > 0.14 && sat < 0.42
         && albedo.r >= albedo.g && albedo.g > albedo.b {
         // Sand & sandstone: individual sparkling quartz grains + subtle golden grazing scatter.
         smoothness = 0.76 * smoothstep(0.80, 0.96, value);
         is_sand = true;
+        porosity = 0.72;
         subsurface = 0.16;
     }
     if snow_and_ores {
@@ -1077,12 +1201,13 @@ fn material(input: MaterialInput) -> Surface {
             sheen_amount = 0.25;
             porosity = 0.15;
         } else {
-            // Glowing ores, crying obsidian, amethyst clusters/buds, sculk, magma:
+            // Emissive ores & crystals (redstone, crying obsidian, amethyst clusters/buds, sculk, magma):
             let ore_mask = smoothstep(0.42, 0.72, sat) * smoothstep(0.10, 0.38, value);
-            emission = max(emission, 0.14 * ore_mask);
-            smoothness = max(smoothness, 0.65 * ore_mask);
+            emission = max(emission, 0.15 * ore_mask);
+            smoothness = max(smoothness, 0.68 * ore_mask);
             if albedo.b > albedo.g * 1.25 && albedo.r > albedo.g * 1.05 && sat > 0.28 {
-                // Amethyst clusters & buds: translucent violet crystal rim scattering.
+                // Amethyst clusters & buds: translucent violet crystal rim scattering (F0=0.05).
+                reflectance = vec3(0.05);
                 subsurface = max(subsurface, 0.44);
                 sheen_amount = max(sheen_amount, 0.28);
             }
@@ -1123,8 +1248,21 @@ fn material(input: MaterialInput) -> Surface {
     } else if bump_strength > 0.0 && dist_sq < 576.0 && !leaves && !plant && !glass && !ice
         && !transparent_solid && !input.translucent && input.fluid == 0u {
         let is_snow = snow_and_ores && value > 0.80 && sat < 0.16;
-        let organic = turf || is_snow || porosity > 0.40;
-        let mat_scale = select(select(select(1.0, 0.55, polished_stone || metal), 0.85, turf), 0.45, is_snow);
+        let organic = turf || is_snow || is_fabric || porosity > 0.58;
+        var mat_scale = 0.85;
+        if is_ceramic {
+            mat_scale = 0.22;
+        } else if polished_stone || metal {
+            mat_scale = 0.38;
+        } else if is_fabric || is_snow {
+            mat_scale = 0.40;
+        } else if is_wood {
+            mat_scale = 0.55;
+        } else if is_masonry || (input.tags & 16384u) != 0u {
+            mat_scale = 1.12;
+        } else if turf {
+            mat_scale = 0.85;
+        }
         let bump = auto_bump_surface(input.position, normal, bump_fw, value,
             dist_sq, bump_strength * mat_scale, organic);
         normal = bump.normal;
@@ -1185,12 +1323,12 @@ fn material(input: MaterialInput) -> Surface {
     let signed_no_l = dot(normal, frame.light_direction);
     let no_l = clamp(signed_no_l, 0.0, 1.0);
     let light_view = clamp(dot(frame.light_direction, view), -1.0, 1.0);
-    // Tokuyoshi (JCGT 2021) Geometric Specular Anti-Aliasing: analytically widen GGX
-    // roughness from screen-space normal derivatives to kill specular crawling/sparkle
-    // on wet surfaces, metals, polished stone, and steep block edges before AA runs.
+    // Tokuyoshi (JCGT 2021) Geometric Specular Anti-Aliasing: gently widen GGX roughness
+    // from screen-space normal derivatives to prevent aliasing without crushing crisp
+    // auto-bump / IPBR specular highlights into flat matte (cap variance at 0.025).
     let dndx = dpdx(normal);
     let dndy = dpdy(normal);
-    let geom_var = min(0.5 * (dot(dndx, dndx) + dot(dndy, dndy)), 0.18);
+    let geom_var = min(0.12 * (dot(dndx, dndx) + dot(dndy, dndy)), 0.025);
     let base_rough = (1.0 - smoothness) * (1.0 - smoothness);
     let roughness = sqrt(clamp(base_rough * base_rough + geom_var, 0.0004, 1.0));
     let shadowed = pack_shadow_active();
@@ -1323,7 +1461,7 @@ fn material(input: MaterialInput) -> Surface {
                     let turf_top_env = graze_v * low_sun * mix(0.25, 1.0, blade_tip)
                         * smoothstep(0.45, 0.96, mesh_ao);
                     profile.density_scale *= 0.65;
-                    profile.amount_scale *= 1.15 * turf_top_env;
+                    profile.amount_scale *= 0.45 * turf_top_env;
                 } else if is_wall_vine {
                     // Flat wall/trunk-clinging vine vs free-hanging vine curtain:
                     // block false backlit glow through solid cliffs (shadow.thickness) or tree
@@ -1459,16 +1597,33 @@ fn material(input: MaterialInput) -> Surface {
             specular = terrain_specular(normal, view, no_l, roughness, reflectance, conductor, albedo)
                 * light * visibility * (ao * leaf_shell * leaf_shell);
         }
-        sunlight *= light;
+        // PBR dielectric energy conservation (kD = 1 - F_rough(L.H)) matching terrain_specular:
+        // uses the same roughness-attenuated grazing Fresnel so matte blocks keep full diffuse chroma.
+        var direct_kd = vec3(1.0);
+        if !metallic && no_l > 0.0 {
+            let h_vec = frame.light_direction + view;
+            let h_dir = h_vec * inverseSqrt(max(dot(h_vec, h_vec), 1e-8));
+            let om_lh = 1.0 - clamp(dot(frame.light_direction, h_dir), 0.0, 1.0);
+            let om_lh2 = om_lh * om_lh;
+            let sf = clamp(1.0 - roughness, 0.0, 1.0);
+            let f_gr = mix(reflectance, vec3(1.0), sf * sf * sf);
+            let f_dir = mix(reflectance, f_gr, om_lh2 * om_lh2 * om_lh);
+            direct_kd = vec3(1.0) - f_dir;
+        }
+        sunlight *= light * direct_kd;
     }
 
     let ambient_ao = ao * material_ao;
-    let dir_lm = select(dir_lm_raw, vec2(1.0), plant);
+    var dir_lm = vec2(1.0);
+    if near_for_deriv && !plant && dot(lm_dx, lm_dx) + dot(lm_dy, lm_dy) > 1e-10 {
+        dir_lm = directional_lightmap_mul(pos_dx, pos_dy, lm_dx, lm_dy, normal, input.normal, input.light);
+    }
 
     let blocklight = surface_blocklight(input.position, input.light, ambient_ao, directional) * dir_lm.x;
     let cave = 0.15 * (1.0 - sky2) * (1.0 - 0.7 * frame.darkness);
     let base = (cave + 1.5 * frame.night_vision) * ao * directional;
-    let diffuse_scale = albedo * (select(1.0, 0.5, metallic) / PI);
+    let diffuse_scale = albedo * (select(1.0, 0.32, metallic) / PI);
+    let direct_diffuse_scale = albedo * (select(1.0, 0.18, metallic) / PI);
     var ambient = diffuse_scale * (blocklight + base);
     if leaves {
         let branch_sky_occ = mix(1.0, 0.84, clamp(branch_core, 0.0, 1.0));
@@ -1485,12 +1640,19 @@ fn material(input: MaterialInput) -> Surface {
         let y_down = 1.0 - fract(frame.camera_position.y + input.position.y - 0.001);
         ambient *= mix(1.0, 0.78, smoothstep(0.05, 0.24, y_down));
     }
-    var diffuse = diffuse_scale * sunlight + foliage + ambient;
+    var diffuse = direct_diffuse_scale * sunlight + foliage + ambient;
     if !leaves && !plant && !input.translucent && input.fluid == 0u {
         let bevel = block_edge_highlight(input.position, input.normal, dist_sq);
         diffuse *= 1.0 + bevel;
     }
-    let glow_mask = select(1.0, smoothstep(0.34, 0.75, value), masked_emitter);
+    // Horizon API 0.2 auto-masked emissives (light_source_tier / whole / threshold):
+    // separates glowing cores (torch flames, lantern glass, furnace fire, copper bulbs, candles)
+    // from dark handles/frames automatically in both HDR and SDR.
+    let tex_bright = 0.5 * (dot(albedo, frame.luminance) + c_max);
+    let tier_masked = input.light_source_tier > 0u && !input.light_source_whole;
+    let auto_thresh = select(0.34, input.light_source_threshold, input.light_source_threshold > 0.001);
+    let auto_mask = smoothstep(max(auto_thresh - 0.08, 0.0), min(auto_thresh + 0.14, 1.0), tex_bright);
+    let glow_mask = select(select(1.0, auto_mask, tier_masked), smoothstep(0.34, 0.75, value), masked_emitter);
     let glow = albedo * max(40.0 * albedo * emission / PI,
         vec3(0.48 * input.emission * glow_mask));
     let color = diffuse + specular + glow;
@@ -1521,7 +1683,7 @@ fn material(input: MaterialInput) -> Surface {
             }
             refl_payload = fresnel * reflectivity;
         }
-        let direct_rgb = max(diffuse_scale * sunlight - diffuse_scale * sss_protected, vec3(0.0)) + foliage + specular;
+        let direct_rgb = max(direct_diffuse_scale * sunlight - direct_diffuse_scale * sss_protected, vec3(0.0)) + foliage + specular;
         let direct_fraction = dot(direct_rgb, frame.luminance) * inv_lum;
         // Write macro/geometric normal to G-buffer (not high-frequency auto-bump) so
         // screen-space contact shadows, GTAO, and SSILVB GI stay 100% flicker-free.

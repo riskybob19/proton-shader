@@ -148,7 +148,7 @@ fn taa_resolve(pixel: vec2<i32>, local_xy: vec2<i32>, size: vec2<i32>, uv: vec2<
     let same_pixel = all(closest.xy == uv) && !sky;
     var pos = center_pos;
     if !same_pixel {
-        pos = view_position(closest.xy, select(closest.z, 1.0, sky));
+        pos = select(view_position_unjittered(closest.xy, closest.z), horizon_view_direction(closest.xy), sky);
     }
     let old_pos = pos + frame.camera_motion;
     let clip = frame.previous_view_projection * select(vec4(old_pos, 1.0), vec4(pos, 0.0), sky);
@@ -156,7 +156,8 @@ fn taa_resolve(pixel: vec2<i32>, local_xy: vec2<i32>, size: vec2<i32>, uv: vec2<
         return textureLoad(taa_current, pixel, 0).rgb;
     }
     let old_uv = 0.5 + clip.xy / clip.w * vec2(0.5, -0.5);
-    let velocity = closest.xy - old_uv;
+    let jitter_uv = select(frame.jitter * vec2(0.5, -0.5), vec2(0.0), sky);
+    let velocity = (closest.xy - jitter_uv) - old_uv;
     let prev_uv = uv - velocity;
     if any(prev_uv <= vec2(0.0)) || any(prev_uv >= vec2(1.0)) {
         return textureLoad(taa_current, pixel, 0).rgb;
@@ -297,17 +298,30 @@ fn taa_resolve(pixel: vec2<i32>, local_xy: vec2<i32>, size: vec2<i32>, uv: vec2<
     history_tm = taa_ycocg_to_rgb(history_ycocg);
 
     // Decima-style crisp motion clarity: reject fractional sub-pixel resampling blur
-    // more decisively during panning so block textures stay sharp in motion, and blend
-    // conservative spatial edge AA on partial-disocclusion/high-motion silhouettes.
+    // more decisively during panning so 16x16 block textures stay sharp in motion, while
+    // keeping full temporal accumulation on geometric depth silhouettes to eliminate jaggies.
+    let zn = taa_tile_depth[taa_tile_idx(local_xy.x, local_xy.y - 1)];
+    let zs = taa_tile_depth[taa_tile_idx(local_xy.x, local_xy.y + 1)];
+    let zw = taa_tile_depth[taa_tile_idx(local_xy.x - 1, local_xy.y)];
+    let ze = taa_tile_depth[taa_tile_idx(local_xy.x + 1, local_xy.y)];
+    let z_span = max(max(abs(depth - zn), abs(depth - zs)), max(abs(depth - zw), abs(depth - ze)));
+    let is_silhouette = !sky && z_span > max(depth * 0.035, 1e-5);
+
     let pixel_offset = 1.0 - abs(2.0 * fract(res * prev_uv) - 1.0);
     var subpix_clarity = 1.0;
-    if motion_px >= 0.08 {
+    if motion_px >= 0.06 {
         let po = max(pixel_offset.x * pixel_offset.y, 0.0);
-        subpix_clarity = sqrt(po) * (0.65 + 0.35 * po);
+        subpix_clarity = sqrt(po) * (0.55 + 0.45 * po);
     }
-    let offcenter = mix(subpix_clarity * 0.25 + 0.75, subpix_clarity * 0.42 + 0.58, motion_tighten);
-    let base_alpha = mix(0.14, 0.08, distance_factor);
-    let motion_alpha = mix(base_alpha, 0.52, smoothstep(0.8, 10.0, motion_px));
+    let offcenter = mix(subpix_clarity * 0.30 + 0.70, subpix_clarity * 0.52 + 0.48, motion_tighten);
+    // Jitter-weighted sub-pixel convergence (#20296): center-aligned Halton samples get
+    // higher weight than corner samples for crisper stationary and slow-panning textures.
+    let jitter_px = frame.jitter * (0.5 * res);
+    let jitter_weight = mix(0.72, 1.32, exp(-2.4 * dot(jitter_px, jitter_px)));
+    let interior_alpha = mix(0.24, 0.16, distance_factor);
+    let edge_alpha = mix(0.14, 0.09, distance_factor);
+    let base_alpha = select(interior_alpha, edge_alpha, is_silhouette) * mix(jitter_weight, 1.0, motion_tighten);
+    let motion_alpha = mix(base_alpha, select(0.62, 0.48, is_silhouette), smoothstep(0.30, 4.0, motion_px));
     var keep = (1.0 - motion_alpha) * offcenter * disocc_keep;
     if sky {
         let sky_move = clamp(smoothstep(0.015, 0.18, length(frame.camera_motion))
@@ -358,7 +372,7 @@ fn compute(input: ComputeInput) {
     var position = vec3(0.0);
     var stored_dist = -1.0;
     if !sky {
-        position = view_position(uv, depth);
+        position = view_position_unjittered(uv, depth);
         stored_dist = min(length(position), 65504.0);
     }
     let resolved = taa_resolve(pixel, local_xy, size, uv, depth, position, c_e);

@@ -14,6 +14,8 @@ const FFT_N: u32 = 128u;
 const FFT_INV_TAU: f32 = 0.159154943;
 const FFT_G: f32 = 9.81;
 const FFT_SIGMA_RHO: f32 = 7.28e-5; // water surface tension / density (m^3/s^2)
+const FFT_LOOP_PERIOD: f32 = 300.0; // quantized loop period (s) so fp32 phase never drifts
+const FFT_DOMEGA: f32 = TAU / 300.0;
 const FFT_SCRATCH_ORIGIN = vec2<i32>(384, 256);
 
 fn fft_cascade_length(cascade: u32) -> f32 {
@@ -160,10 +162,12 @@ fn fft_eval_spectrum_packed(nx: u32, nz: u32, cascade: u32) -> vec4<f32> {
     let h0_pos = g_pos * (amp_pos * 0.70710678);
     let h0_neg_conj = vec2(g_neg.x, -g_neg.y) * (amp_neg * 0.70710678);
 
-    // Modulo-TAU wrapped phase evolution predicted +1 frame ahead for water_ocean_previous read.
-    let omega = sqrt(FFT_G * k + FFT_SIGMA_RHO * k * k * k);
+    // Quantized 300 s loop phase evolution predicted +1 frame ahead for water_ocean_previous read.
+    let omega_raw = sqrt(FFT_G * k + FFT_SIGMA_RHO * k * k * k);
+    let omega = max(round(omega_raw / FFT_DOMEGA), 1.0) * FFT_DOMEGA;
     let t_next = frame.time + clamp(frame.delta_time, 0.0, 0.1);
-    let wt = fract(omega * (t_next * 0.85) * FFT_INV_TAU) * TAU;
+    let t_loop = fract((t_next * 0.85) / FFT_LOOP_PERIOD) * FFT_LOOP_PERIOD;
+    let wt = fract(omega * t_loop * FFT_INV_TAU) * TAU;
     let c = cos(wt);
     let s = sin(wt);
 
